@@ -26,6 +26,30 @@ logging.getLogger("scrapy.downloadermiddlewares").setLevel(logging.WARNING)
 
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add repo root for db_queue
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    from db_queue import (
+        filter_pending_urls,
+        save_scraped_product,
+        get_competitor_from_url,
+        get_competitor_name_from_url,
+    )
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+    def get_competitor_from_url(url: str = "", default_name: str = None, default_id: int = None):
+        target = (url or "").lower()
+        if "homegallery" in target:
+            return "Home Gallery Stores", 15177
+        return "Coleman Furniture", 17028
+    def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
+        name, _ = get_competitor_from_url(url)
+        return name
+
 from scrapy.crawler import CrawlerProcess
 from scrapy.utils.project import get_project_settings
 from fetcher.product_fetcher import ProductFetcher
@@ -110,6 +134,9 @@ def main():
     
     download_delay = float(os.getenv('DOWNLOAD_DELAY', '0.1'))
     settings.set('DOWNLOAD_DELAY', download_delay)
+    settings.set('ROBOTSTXT_OBEY', False)
+    settings.set('COOKIES_ENABLED', True)
+    settings.set('USER_AGENT', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36')
     
     # Configure logging based on verbose flag
     if args.verbose:
@@ -160,6 +187,16 @@ def main():
             logger.warning(f"No URLs found in urls-file: {args.urls_file}")
             logger.info(f"✅ Scraping completed. Output saved to: {output_file}")
             return output_file
+
+        if HAS_DB_QUEUE:
+            first_url = input_urls[0] if input_urls else args.website_url
+            comp_name, cid = get_competitor_from_url(first_url or args.website_url, default_name="Coleman Furniture", default_id=17028)
+            init_c = len(input_urls)
+            input_urls = filter_pending_urls(comp_name, input_urls, competitor_id=cid)
+            logger.info(f"MySQL DB Queue check: {init_c - len(input_urls):,} URLs already completed in DB. Remaining pending: {len(input_urls):,}")
+            if not input_urls:
+                logger.info(f"All {init_c:,} URLs already scraped in database! Exiting cleanly.")
+                return output_file
 
         logger.info(f"🔁 Retry mode enabled with {len(input_urls)} URLs from: {args.urls_file}")
         process.crawl(

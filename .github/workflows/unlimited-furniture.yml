@@ -7,11 +7,22 @@ on:
         description: "Base site URL"
         required: true
         default: "https://www.unlimitedfurnituregroup.com"
+      scrape_mode:
+        description: "Scrape Mode: 'remaining' (only pending/unscraped URLs in DB) or 'full' (all URLs)"
+        required: true
+        default: "remaining"
+        type: choice
+        options:
+          - remaining
+          - full
+      max_runners:
+        description: "Max parallel runners (matrix jobs, max 250)"
+        default: "120"
       total_sitemaps:
-        description: "Total sitemaps to process (0 = auto / all)"
+        description: "Total sitemaps to process (0 = auto / all, used when resume mode is off)"
         default: "0"
       sitemaps_per_job:
-        description: "Sitemaps per parallel job"
+        description: "Sitemaps per parallel job (used when resume mode is off)"
         default: "2"
       urls_per_sitemap:
         description: "Max URLs per sitemap (0 = all)"
@@ -23,12 +34,21 @@ on:
         description: "Delay between requests (seconds)"
         default: "0.5"
 
+env:
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
+
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      matrix: ${{ steps.build_matrix.outputs.matrix }}
       site_name: ${{ steps.get_site_name.outputs.site_name }}
+      has_url_chunks: ${{ steps.build_matrix.outputs.has_url_chunks }}
     steps:
       - name: Extract site name from URL
         id: get_site_name
@@ -38,27 +58,28 @@ jobs:
           echo "site_name=$SITE_NAME" >> $GITHUB_OUTPUT
           echo "Site name: $SITE_NAME"
 
-      - name: Build job matrix
-        id: matrix
+      - name: Build clean runner matrix
+        id: build_matrix
         env:
           BASE_URL: ${{ github.event.inputs.url }}
           TOTAL_SITEMAPS: ${{ github.event.inputs.total_sitemaps }}
           PER_JOB: ${{ github.event.inputs.sitemaps_per_job }}
         run: |
-          python3 - << 'EOF'
+          python3 -c "import textwrap, sys; exec(textwrap.dedent(sys.stdin.read()))" << 'EOF'
           import os
           import json
+          import glob
           import urllib.request
           import re
           from xml.etree import ElementTree as ET
 
+          # Standard sitemap-driven discovery
           url = os.environ.get("BASE_URL", "https://www.unlimitedfurnituregroup.com").rstrip("/")
           total_input = int(os.environ.get("TOTAL_SITEMAPS", "0") or "0")
           per_job = int(os.environ.get("PER_JOB", "2") or "2")
           if per_job < 1:
               per_job = 2
 
-          # Discover sitemaps from robots.txt or defaults
           index_urls = []
           try:
               req = urllib.request.Request(f"{url}/robots.txt", headers={"User-Agent": "Mozilla/5.0"})
@@ -84,13 +105,16 @@ jobs:
                       text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL)
                       root = ET.fromstring(text)
                       for loc in root.findall('.//{http://www.sitemaps.org/schemas/sitemap/0.9}loc'):
-                          if loc.text and loc.text.strip() not in child_sitemaps:
-                              child_sitemaps.append(loc.text.strip())
+                          val = loc.text.strip() if loc.text else ""
+                          if val:
+                              fname = val.split("/")[-1]
+                              if not any(existing.split("/")[-1] == fname for existing in child_sitemaps):
+                                  child_sitemaps.append(val)
               except Exception as e:
                   print(f"Error parsing sitemap index {idx}: {e}")
 
-          total_found = len(child_sitemaps) or 32
-          print(f"Discovered {total_found} child sitemaps in total.")
+          total_found = len(child_sitemaps) or 16
+          print(f"Discovered {total_found} unique child sitemaps in total.")
 
           if total_input > 0:
               total_to_process = min(total_input, total_found)
@@ -98,29 +122,45 @@ jobs:
               total_to_process = total_found
 
           jobs = (total_to_process + per_job - 1) // per_job
-          matrix = []
+          matrix_items = []
           for i in range(jobs):
               offset = i * per_job
               limit = min(per_job, total_to_process - offset)
-              matrix.append({
+              matrix_items.append({
+                  "chunk_id": str(offset),
                   "offset": offset,
                   "limit": limit,
-                  "url": url
+                  "is_resume": "false"
               })
 
-          matrix_json = json.dumps(matrix)
-          print(f"Planned {len(matrix)} jobs for {total_to_process} sitemaps (per job: {per_job})")
+          matrix_json = json.dumps({"include": matrix_items})
+          print(f"Planned {len(matrix_items)} jobs for {total_to_process} sitemaps (per job: {per_job})")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={matrix_json}\n")
+              f.write("has_url_chunks=false\n")
           EOF
+
+      - name: Upload URL chunks artifact
+        if: steps.build_matrix.outputs.has_url_chunks == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unlimited_url_chunks
+          path: url_chunks
+          retention-days: 2
 
   scrape:
     needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.matrix != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.plan.outputs.matrix || '{"include":[]}') }}
 
     steps:
       - name: Checkout repository
@@ -135,20 +175,38 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 lxml urllib3 curl_cffi
+          pip install requests beautifulsoup4 lxml urllib3 curl_cffi pymysql
+
+      - name: Download URL chunks artifact
+        if: needs.plan.outputs.has_url_chunks == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: unlimited_url_chunks
+          path: url_chunks
 
       - name: Run unlimitedfurniture scraper
         env:
-          CURR_URL:             ${{ matrix.url }}
-          SITEMAP_OFFSET:       ${{ matrix.offset }}
-          MAX_SITEMAPS:         ${{ matrix.limit }}
+          CHUNK_ID:             ${{ matrix.chunk_id }}
+          URLS_FILE:            ${{ matrix.is_resume == 'true' && format('url_chunks/chunk_{0}.txt', matrix.chunk_id) || '' }}
+          FLARESOLVERR_URL:     "http://localhost:8191/v1"
+          CURR_URL:             ${{ github.event.inputs.url }}
+          SITEMAP_OFFSET:       ${{ matrix.offset || '0' }}
+          MAX_SITEMAPS:         ${{ matrix.limit || '0' }}
           MAX_URLS_PER_SITEMAP: ${{ github.event.inputs.urls_per_sitemap }}
           MAX_WORKERS:          ${{ github.event.inputs.max_workers }}
           REQUEST_DELAY:        ${{ github.event.inputs.request_delay }}
+          MYSQL_HOST:           ${{ secrets.MYSQL_HOST }}
+          MYSQL_PORT:           ${{ secrets.MYSQL_PORT || '3306' }}
+          MYSQL_USER:           ${{ secrets.MYSQL_USER }}
+          MYSQL_PASS:           ${{ secrets.MYSQL_PASS }}
+          MYSQL_DB:             ${{ secrets.MYSQL_DB }}
+          SCRAPE_MODE:          ${{ github.event.inputs.scrape_mode || 'remaining' }}
         run: |
           echo "========================================"
           echo " unlimitedfurniture Scraper — Job Configuration"
           echo "========================================"
+          echo "CHUNK_ID             : $CHUNK_ID"
+          echo "URLS_FILE            : $URLS_FILE"
           echo "CURR_URL             : $CURR_URL"
           echo "SITEMAP_OFFSET       : $SITEMAP_OFFSET"
           echo "MAX_SITEMAPS         : $MAX_SITEMAPS"
@@ -167,7 +225,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chunk_${{ matrix.offset }}
+          name: chunk_${{ matrix.chunk_id }}
           path: |
             url_list_chunk_*.txt
             media/output/scrapping/unlimitedfurniture/unlimitedfurniture_products_chunk_*.csv
@@ -191,47 +249,65 @@ jobs:
 
       - name: Download all chunk artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: chunks
           pattern: chunk_*
           merge-multiple: true
 
-      - name: Merge CSV chunks
+      - name: Merge CSV chunks and combine with existing FTP data
         id: merge_csv
+        env:
+          RESUME_MODE: ${{ github.event.inputs.resume_unscraped_only != 'false' && github.event.inputs.resume_unscraped_only != '' }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          FTP_PATH: ${{ secrets.FTP_PATH || '/scrap' }}
         run: |
-          echo "Merging CSV chunks..."
+          python3 -c "import textwrap, sys; exec(textwrap.dedent(sys.stdin.read()))" << 'EOF'
+          import glob
+          import os
+          import csv
 
-          CSV_FILES=$(find chunks -name "unlimitedfurniture_products_chunk_*.csv" 2>/dev/null)
+          chunk_files = glob.glob("chunks/**/unlimitedfurniture_products_chunk_*.csv", recursive=True)
+          rows = []
+          header = None
+          seen_urls = set()
 
-          if [ -z "$CSV_FILES" ]; then
-            echo "ERROR: No CSV files found!"
-            ls -la chunks/ 2>/dev/null || echo "chunks/ directory not found"
-            exit 1
-          fi
+          for cf in sorted(chunk_files):
+              try:
+                  with open(cf, "r", encoding="utf-8") as f:
+                      r = csv.reader(f)
+                      cf_header = next(r, None)
+                      if not header and cf_header:
+                          header = cf_header
+                      for row in r:
+                          if row:
+                              u = row[0].strip()
+                              if u not in seen_urls:
+                                  seen_urls.add(u)
+                                  rows.append(row)
+              except Exception as e:
+                  print(f"Error reading {cf}: {e}")
 
-          echo "Found files:"
-          echo "$CSV_FILES"
+          print(f"Merged {len(rows):,} products from {len(chunk_files)} chunk files.")
+          if not header:
+              header = [
+                  "Ref Product URL", "Ref Product ID", "Ref Category", "Ref Category URL",
+                  "Ref Brand Name", "Ref Product Name", "Ref SKU", "Ref MPN", "Ref GTIN",
+                  "Ref Price", "Ref Main Image", "Ref Quantity", "Ref Group Attr 1",
+                  "Ref Group Attr 2", "Ref Status", "Date Scrapped"
+              ]
 
-          FIRST_FILE=$(echo "$CSV_FILES" | head -n 1)
-          head -n 1 "$FIRST_FILE" > unlimitedfurniture_products_full.csv
+          with open("unlimitedfurniture_products_full.csv", "w", newline="", encoding="utf-8") as f:
+              w = csv.writer(f)
+              w.writerow(header)
+              w.writerows(rows)
 
-          TOTAL_ROWS=0
-          FILE_COUNT=0
-          for f in $CSV_FILES; do
-            if [ -f "$f" ]; then
-              FILE_COUNT=$((FILE_COUNT + 1))
-              ROWS=$(tail -n +2 "$f" | wc -l)
-              TOTAL_ROWS=$((TOTAL_ROWS + ROWS))
-              echo "  $f — $ROWS rows"
-              tail -n +2 "$f" | sed '/^$/d' >> unlimitedfurniture_products_full.csv
-            fi
-          done
-
-          FINAL_ROWS=$(tail -n +2 unlimitedfurniture_products_full.csv | wc -l)
-          echo "Merged: $FINAL_ROWS rows from $FILE_COUNT chunk files"
-
-          echo "file_count=$FILE_COUNT" >> $GITHUB_OUTPUT
-          echo "final_rows=$FINAL_ROWS" >> $GITHUB_OUTPUT
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fo:
+              fo.write(f"final_rows={len(rows)}\n")
+          EOF
 
       - name: Merge failure logs
         if: always()
@@ -289,6 +365,13 @@ jobs:
 
       - name: Build FTP directory structure
         id: ftp_structure
+        env:
+          RESUME_MODE: ${{ github.event.inputs.resume_unscraped_only != 'false' && github.event.inputs.resume_unscraped_only != '' }}
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
+          FTP_PATH: ${{ secrets.FTP_PATH || '/scrap' }}
         run: |
           DATE=$(date +%Y%m%d)
           TIMESTAMP=$(date +%Y%m%d%H%M)
@@ -309,8 +392,42 @@ jobs:
           FINAL_SCRAPED="$FINAL_DIR/FinalScrappedData${TIMESTAMP}.csv"
           FINAL_URL="$FINAL_DIR/FinalURLListForScrap${TIMESTAMP}.csv"
 
-          cp all_sitemap_urls.txt "$INPUT_URL" 2>/dev/null || true
-          cp all_sitemap_urls.txt "$TEMP_URL" 2>/dev/null || true
+          # If in resume mode, try to fetch the master URLList from FTP so full tracking is preserved
+          python3 -c "
+          import os, ftplib, io
+          resume_mode = os.environ.get('RESUME_MODE', 'false').lower() in ('true', '1', 'yes')
+          ftp_host = os.environ.get('FTP_HOST', '').strip()
+          ftp_user = os.environ.get('FTP_USER', '').strip()
+          ftp_pass = os.environ.get('FTP_PASS', '').strip()
+          ftp_port = int(os.environ.get('FTP_PORT', '21') or '21')
+          ftp_path = os.environ.get('FTP_PATH', '/scrap').rstrip('/')
+          if ftp_host and ftp_user and ftp_pass:
+              try:
+                  ftp = ftplib.FTP()
+                  ftp.connect(ftp_host, ftp_port, timeout=30)
+                  ftp.login(ftp_user, ftp_pass)
+                  comp_dir = f'{ftp_path}/Unlimitedfurniture'
+                  date_dirs = sorted([d for d in ftp.nlst(comp_dir) if d.split('/')[-1].isdigit()])
+                  if date_dirs:
+                      latest_d = sorted(date_dirs)[-1]
+                      temp_dir = f'{latest_d}/output/temp'
+                      files = ftp.nlst(temp_dir)
+                      url_files = [f for f in files if 'URLListForScrap' in f and f.endswith('.csv')]
+                      if url_files:
+                          latest_u = sorted(url_files)[-1]
+                          with open('$TEMP_URL', 'wb') as f_out:
+                              ftp.retrbinary(f'RETR {latest_u}', f_out.write)
+                          print(f'Fetched existing master URLListForScrap from FTP: {latest_u}')
+                  ftp.quit()
+              except Exception as e:
+                  print(f'Could not fetch existing URLListForScrap: {e}')
+          " || true
+
+          if [ ! -s "$TEMP_URL" ]; then
+            cp all_sitemap_urls.txt "$INPUT_URL" 2>/dev/null || true
+            cp all_sitemap_urls.txt "$TEMP_URL" 2>/dev/null || true
+          fi
+
           cp unlimitedfurniture_products_full.csv "$FINAL_SCRAPED" 2>/dev/null || true
 
           echo "FTP structure prepared:"

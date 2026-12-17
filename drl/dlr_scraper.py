@@ -27,10 +27,38 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+try:
     from ftp_manager import FTPManager, normalize_competitor_name
     HAS_FTP_MANAGER = True
 except Exception:
     HAS_FTP_MANAGER = False
+
+try:
+    from db_queue import (
+        filter_pending_urls,
+        save_scraped_product,
+        get_competitor_name_from_url,
+        get_competitor_from_url,
+    )
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+    def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
+        target = (url or "").lower()
+        if "bedroomfurniture" in target:
+            return "Bedroom Furniture Discounts"
+        elif "diningrooms" in target:
+            return "Dining Rooms Outlet"
+        elif "tvstands" in target:
+            return "TV Stands Outlet"
+        return default or "Discount Living Rooms"
+    def get_competitor_from_url(url: str = "", default_name: str = None, default_id: int = None):
+        return get_competitor_name_from_url(url, default_name), default_id
 
 # ================= BYPASS MODULES =================
 
@@ -87,10 +115,10 @@ SITE_SITEMAPS = {
 }
 
 SITE_COMPETITORS = {
-    "discountlivingrooms": "DiscountLivingRooms",
-    "bedroomfurniturediscounts": "Bedroomfurniturediscounts",
-    "diningroomsoutlet": "DiningRoomsOutlet",
-    "tvstandsoutlet": "TvStandsOutlet",
+    "discountlivingrooms": "Discount Living Rooms",
+    "bedroomfurniturediscounts": "Bedroom Furniture Discounts",
+    "diningroomsoutlet": "Dining Rooms Outlet",
+    "tvstandsoutlet": "TV Stands Outlet",
 }
 
 SITE_NAME = os.getenv("SITE_NAME", "").strip().lower()
@@ -98,9 +126,9 @@ if not SITE_NAME:
     parsed_netloc = urlparse(CURR_URL).netloc.replace("www.", "").split(".")[0]
     SITE_NAME = parsed_netloc or "discountlivingrooms"
 
-COMPETITOR_NAME = SITE_COMPETITORS.get(
-    SITE_NAME,
-    normalize_competitor_name(SITE_NAME) if HAS_FTP_MANAGER else SITE_NAME.capitalize()
+COMPETITOR_NAME = os.getenv("COMPETITOR_NAME", "").strip() or get_competitor_name_from_url(
+    CURR_URL,
+    default=SITE_COMPETITORS.get(SITE_NAME, "Discount Living Rooms")
 )
 DATE_DIR = datetime.now(timezone.utc).strftime("%Y%m%d")
 REMOTE_TEMP_DIR = f"{FTP_PATH.rstrip('/')}/{COMPETITOR_NAME}/{DATE_DIR}/output/temp"
@@ -418,7 +446,17 @@ class BypassSession:
                 "Sec-Fetch-Site": "same-origin",
             })
 
-        # Fast Strategy 1: Direct curl_cffi with Chrome TLS impersonation (with or without cf_clearance)
+        # Fast Strategy 1: If we have clearance cookies from FlareSolverr, try direct requests.Session first
+        if self.clearance_cookies.get("cf_clearance"):
+            try:
+                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=15, verify=False)
+                if resp.status_code == 200 and not self._is_challenge(resp.text):
+                    log(f"Fast direct session request succeeded for {url} using cf_clearance", "DEBUG")
+                    return resp.text
+            except Exception as e:
+                log(f"Direct session request error with cf_clearance: {e}", "DEBUG")
+
+        # Fast Strategy 2: Direct curl_cffi with Chrome TLS impersonation
         if HAS_CURL_CFFI:
             for imp in ["chrome124", "chrome120"]:
                 try:
@@ -437,23 +475,9 @@ class BypassSession:
                         return resp.text
                     elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
                         log(f"curl_cffi ({imp}) challenged/blocked on {url}", "DEBUG")
-                        if "cf_clearance" in self.clearance_cookies:
-                            self.clearance_cookies.pop("cf_clearance", None)
                         break
                 except Exception as e:
                     log(f"curl_cffi ({imp}) error for {url}: {e}", "DEBUG")
-
-        # Fast Strategy 2: If we have clearance cookies, try requests.Session
-        if self.clearance_cookies.get("cf_clearance"):
-            try:
-                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=15, verify=False)
-                if resp.status_code == 200 and not self._is_challenge(resp.text):
-                    log(f"Fast direct session request succeeded for {url} using cf_clearance", "DEBUG")
-                    return resp.text
-                elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
-                    self.clearance_cookies.pop("cf_clearance", None)
-            except Exception as e:
-                log(f"Fast direct session request failed: {e}", "DEBUG")
 
         # Fallback Strategy: If FlareSolverr is configured and direct request was blocked or failed
         if FLARESOLVERR_URL:
@@ -1166,6 +1190,23 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
             stats['products_fetched'] += 1
             if uploader:
                 uploader.on_item_scraped(stats['products_fetched'], file_handle=csv_file_handle)
+
+        if HAS_DB_QUEUE:
+            try:
+                comp = get_competitor_name_from_url(product_url, default=COMPETITOR_NAME)
+                save_scraped_product(comp, None, {
+                    "url": product_url,
+                    "product_id": product_info.get("product_id"),
+                    "name": product_info.get("name"),
+                    "sku": product_info.get("sku"),
+                    "brand": product_info.get("brand"),
+                    "category": product_info.get("category"),
+                    "price": product_info.get("price"),
+                    "image": product_info.get("main_image"),
+                    "status": product_info.get("status")
+                })
+            except Exception as _dbe:
+                log(f"DB save warning: {_dbe}", "DEBUG")
         
         log(f"Fetched product {product_info['product_id']}: {product_info['name'][:50]}...", "INFO")
         
@@ -1281,11 +1322,20 @@ def collect_all_sitemap_urls(sitemap: Optional[str] = None, output_file: Optiona
         f.write("\n".join(unique_urls))
     log(f"Saved {len(unique_urls):,} unique product URLs to {target_file}")
 
+    if HAS_DB_QUEUE and unique_urls:
+        try:
+            log(f"Registering {len(unique_urls):,} sitemap URLs into MySQL competitor_urls table...")
+            filter_pending_urls(COMPETITOR_NAME, unique_urls, mode="full")
+            log(f"✓ Successfully registered all {len(unique_urls):,} URLs in competitor_urls table.")
+        except Exception as ex_db:
+            log(f"⚠ Warning: Could not register URLs to DB: {ex_db}", "WARNING")
+
     return unique_urls
 
 # ================= MAIN =================
 
 def main():
+    global URLS_FILE
     sitemap = get_sitemap_url()
 
     if COLLECT_URLS_ONLY or "--collect-urls" in sys.argv:
@@ -1310,6 +1360,34 @@ def main():
     log("=" * 60)
 
     urls_to_process = []
+    sitemaps = []
+
+    use_ftp = os.getenv("USE_FTP_URLS", "").strip().lower() in ("1", "true", "yes") or "--use-ftp-urls" in sys.argv
+    if not URLS_FILE and use_ftp:
+        target_local_urls = f"all_urls_{SITE_NAME}.txt"
+        if not os.path.exists(target_local_urls) or os.path.getsize(target_local_urls) == 0:
+            if not (FTP_HOST and FTP_USER and FTP_PASS):
+                log("FTP credentials (FTP_HOST, FTP_USER, FTP_PASS) are not set in environment; skipping FTP download.", "WARNING")
+            else:
+                remote_ftp_urls = f"{FTP_PATH.rstrip('/')}/urls/all_urls_{SITE_NAME}.txt"
+                log(f"Attempting to download pre-collected URLs from FTP: {remote_ftp_urls}...")
+                try:
+                    import ftplib
+                    ftp_port = FTP_PORT or 21
+                    ftp_client = ftplib.FTP()
+                    ftp_client.connect(FTP_HOST, ftp_port, timeout=30)
+                    ftp_client.login(FTP_USER, FTP_PASS)
+                    with open(target_local_urls, "wb") as _f_ftp:
+                        ftp_client.retrbinary(f"RETR {remote_ftp_urls}", _f_ftp.write)
+                    ftp_client.quit()
+                    if os.path.exists(target_local_urls) and os.path.getsize(target_local_urls) > 0:
+                        log(f"✓ Fetched {os.path.getsize(target_local_urls):,} bytes from FTP for {SITE_NAME}")
+                        URLS_FILE = target_local_urls
+                except Exception as _fe:
+                    log(f"⚠ Could not fetch URLs from FTP ({_fe})", "WARNING")
+        else:
+            log(f"Using already cached {target_local_urls}")
+            URLS_FILE = target_local_urls
 
     # Mode 1: Pre-partitioned URL list (evenly balanced across runners)
     if URLS_FILE and os.path.exists(URLS_FILE):
@@ -1317,6 +1395,12 @@ def main():
         with open(URLS_FILE, "r", encoding="utf-8") as uf:
             urls_to_process = [line.strip() for line in uf if line.strip() and line.strip().startswith("http")]
         log(f"Product URLs assigned to this chunk from {URLS_FILE}: {len(urls_to_process):,}")
+
+        # Filter against MySQL Queue
+        if HAS_DB_QUEUE:
+            initial_count = len(urls_to_process)
+            urls_to_process = filter_pending_urls(COMPETITOR_NAME, urls_to_process)
+            log(f"MySQL DB Queue check: {initial_count - len(urls_to_process):,} URLs already completed in DB. Remaining pending: {len(urls_to_process):,}")
 
     # Mode 2: Legacy Sitemap-offset processing (fallback)
     else:
@@ -1387,6 +1471,8 @@ def main():
                 log(f"Chunk {CHUNK_INDEX} out of range for {total_discovered} URLs. Exiting.", "WARNING")
                 sys.exit(0)
             urls_to_process = discovered_urls[start_idx:end_idx]
+            if HAS_DB_QUEUE:
+                urls_to_process = filter_pending_urls(COMPETITOR_NAME, urls_to_process)
             log(f"URL Chunking Active: Chunk {CHUNK_INDEX + 1}/{TOTAL_CHUNKS} -> processing {len(urls_to_process)} URLs ({start_idx} to {end_idx} of {total_discovered})")
         else:
             if SITEMAP_OFFSET >= len(sitemaps):

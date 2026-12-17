@@ -11,18 +11,34 @@ on:
         description: "Base site URL"
         required: true
         default: "https://www.cymax.com"
+      scrape_mode:
+        description: "Scrape Mode: remaining (only unscraped pending URLs from DB) or full (all URLs)"
+        type: choice
+        required: true
+        default: "remaining"
+        options:
+          - "remaining"
+          - "full"
       urls_per_job:
         description: "Max URLs to process per job (splits large sitemaps)"
         default: "50000"
       total_chunks:
         description: "Number of parallel chunks to split into (0 = auto by urls_per_job)"
-        default: "0"
+        default: "220"
       max_workers:
         description: "Parallel requests per job"
         default: "6"
       request_delay:
         description: "Delay between requests (seconds)"
         default: "0"
+
+env:
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
 
 jobs:
   plan:
@@ -45,8 +61,8 @@ jobs:
       - name: Start FlareSolverr pool
         id: flaresolverr_pool
         run: |
-          INSTANCES="${{ github.event.inputs.max_workers }}"
-          PLAN_MAX_INSTANCES=4
+          INSTANCES=1
+          PLAN_MAX_INSTANCES=1
           if ! [[ "$INSTANCES" =~ ^[0-9]+$ ]] || [ "$INSTANCES" -lt 1 ]; then
             INSTANCES=1
           fi
@@ -128,7 +144,7 @@ jobs:
             ${{ runner.os }}-pip-
 
       - name: Install dependencies
-        run: pip install --no-cache-dir requests beautifulsoup4 lxml
+        run: pip install --no-cache-dir requests beautifulsoup4 lxml pymysql
 
       - name: Collect all product URLs
         id: collect_urls
@@ -136,6 +152,9 @@ jobs:
           COLLECT_URLS_ONLY: "1"
           MASTER_URLS_FILE: cymax_all_urls.txt
           CURR_URL: ${{ github.event.inputs.url }}
+          FLARESOLVERR_INSTANCES: ${{ steps.flaresolverr_pool.outputs.instances }}
+          FLARESOLVERR_URL: ${{ steps.flaresolverr_pool.outputs.first_url }}
+          FLARESOLVERR_URLS: ${{ steps.flaresolverr_pool.outputs.urls }}
         run: |
           python cymax/cymax.py
           if [ ! -f cymax_all_urls.txt ]; then
@@ -167,6 +186,12 @@ jobs:
               URLS_PER_JOB=50000
             fi
             CHUNK_COUNT=$(( (TOTAL_URLS + URLS_PER_JOB - 1) / URLS_PER_JOB ))
+          fi
+
+          # Ensure matrix doesn't exceed GitHub Actions 256 job limit
+          if [ "$CHUNK_COUNT" -gt 250 ]; then
+            CHUNK_COUNT=250
+            URLS_PER_JOB=$(( (TOTAL_URLS + CHUNK_COUNT - 1) / CHUNK_COUNT ))
           fi
 
           echo "Total URLs: $TOTAL_URLS"
@@ -210,7 +235,6 @@ jobs:
     # timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 20
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -295,7 +319,7 @@ jobs:
             ${{ runner.os }}-pip-
 
       - name: Install dependencies
-        run: pip install --no-cache-dir requests beautifulsoup4 lxml
+        run: pip install --no-cache-dir requests beautifulsoup4 lxml pymysql
 
       - name: Download URL list artifact
         uses: actions/download-artifact@v4
@@ -427,7 +451,13 @@ jobs:
         run: |
           DATE=$(date +%Y%m%d)
           TIMESTAMP=$(date +%Y%m%d%H%M)
-          COMPETITOR="Cymax"
+          
+          SITE_NAME="${{ needs.plan.outputs.site_name }}"
+          case "$SITE_NAME" in
+            homesquare) COMPETITOR="HomeSquare" ;;
+            cymax)      COMPETITOR="Cymax" ;;
+            *)          COMPETITOR=$(echo "$SITE_NAME" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}') ;;
+          esac
 
           echo "competitor=$COMPETITOR" >> $GITHUB_OUTPUT
           echo "date_str=$DATE" >> $GITHUB_OUTPUT
@@ -438,7 +468,7 @@ jobs:
 
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/input/URLList${TIMESTAMP}.csv" 2>/dev/null || true
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/output/temp/URLListForScrap${TIMESTAMP}.csv" 2>/dev/null || true
-          cp cymax_merged.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || true
+          cp cymax_products_full.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || cp cymax_merged.csv "ftp_output/${COMPETITOR}/${DATE}/output/FinalScrappedData${TIMESTAMP}.csv" 2>/dev/null || true
 
           echo "FTP structure:"
           find ftp_output -type f | sort

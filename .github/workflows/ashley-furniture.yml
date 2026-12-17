@@ -1,5 +1,9 @@
 name: Ashley Furniture - Parallel Product Scraper
 
+permissions:
+  contents: read
+  actions: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -147,17 +151,17 @@ jobs:
           echo "Pages: $START_PAGE - $END_PAGE"
           
           # Run URL collection script
-          OUTPUT=$(python colemanfurniture_brand_file_scraper/scripts/run_ashley_scraper.py \
+          python colemanfurniture_brand_file_scraper/scripts/run_ashley_scraper.py \
             --manufacturer-id "$MANUFACTURER_ID" \
             --start-page "$START_PAGE" \
             --end-page "$END_PAGE" \
             --chunk "$CHUNK" \
             --url-concurrency "$URL_CONCURRENCY" \
             --job-id "chunk_$CHUNK" \
-            --output-dir output)
+            --output-dir output
           
           # Extract output file path
-          OUTPUT_FILE=$(echo "$OUTPUT" | grep "OUTPUT_FILE=" | cut -d'=' -f2)
+          OUTPUT_FILE=$(find output -name "ashley_urls_chunk_${CHUNK}_*.json" -type f | head -n 1)
           echo "OUTPUT_FILE=$OUTPUT_FILE" >> $GITHUB_ENV
           
       - name: List output files
@@ -313,6 +317,14 @@ jobs:
       - name: Create output directory
         run: mkdir -p output
           
+      - name: Download merged URLs artifact
+        if: ${{ github.event.inputs.scrape_only != 'true' || github.event.inputs.urls_file == '' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ashley_urls_complete
+          path: url_chunks
+
       - name: Determine URLs file
         id: urls_file
         run: |
@@ -320,13 +332,13 @@ jobs:
             # Use provided URLs file
             echo "file=${{ github.event.inputs.urls_file }}" >> $GITHUB_OUTPUT
           else
-            # Download merged URLs artifact
-            echo "Downloading merged URLs..."
-            if [ -d "url_chunks" ]; then
-              rm -rf url_chunks
+            # Download merged URLs artifact fallback if not present
+            COMPLETE_FILE=$(find url_chunks -name "*.json" -type f 2>/dev/null | head -n 1)
+            if [ -z "$COMPLETE_FILE" ]; then
+              echo "Attempting gh run download fallback..."
+              gh run download ${{ github.run_id }} -n ashley_urls_complete -D url_chunks || true
+              COMPLETE_FILE=$(find url_chunks -name "*.json" -type f 2>/dev/null | head -n 1)
             fi
-            gh run download ${{ github.run_id }} -n ashley_urls_complete -D url_chunks
-            COMPLETE_FILE=$(find url_chunks -name "*.json" -type f | head -n 1)
             echo "file=$COMPLETE_FILE" >> $GITHUB_OUTPUT
           fi
         env:
@@ -443,6 +455,7 @@ jobs:
 
       - name: Download all product artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: product_chunks
           
@@ -569,11 +582,13 @@ jobs:
           COMP_DIR="output/Ashley/$DATE"
           mkdir -p "$COMP_DIR/input" "$COMP_DIR/output/temp" "$COMP_DIR/output"
           
-          if [ -f "urls_merged.csv" ] || [ -f "url_chunks/ashley_urls.json" ]; then
-            URL_FILE="urls_merged.csv"
-            [ ! -f "$URL_FILE" ] && URL_FILE="url_chunks/ashley_urls.json"
-            cp "$URL_FILE" "$COMP_DIR/input/URLList${TS}.csv" 2>/dev/null || true
-            cp "$URL_FILE" "$COMP_DIR/output/temp/URLListForScrap${TS}.csv" 2>/dev/null || true
+          URL_FILE=$(find output -name "ashley_urls_complete_*.json" 2>/dev/null | head -n 1)
+          if [ -z "$URL_FILE" ]; then
+            URL_FILE=$(find url_chunks -name "*.json" 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$URL_FILE" ]; then
+            cp "$URL_FILE" "$COMP_DIR/input/URLList${TS}.json" 2>/dev/null || true
+            cp "$URL_FILE" "$COMP_DIR/output/temp/URLListForScrap${TS}.json" 2>/dev/null || true
           fi
           
           if [ -f "ashley_products_full.csv" ]; then

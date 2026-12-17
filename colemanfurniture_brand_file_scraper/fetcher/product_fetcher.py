@@ -15,6 +15,30 @@ import logging
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+# Add repo root for db_queue
+REPO_ROOT = str(Path(__file__).parent.parent.parent)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    from db_queue import (
+        filter_pending_urls,
+        save_scraped_product,
+        get_competitor_from_url,
+        get_competitor_name_from_url,
+    )
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+    def get_competitor_from_url(url: str = "", default_name: str = None, default_id: int = None):
+        target = (url or "").lower()
+        if "homegallery" in target:
+            return "Home Gallery Stores", 15177
+        return "Coleman Furniture", 17028
+    def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
+        name, _ = get_competitor_from_url(url)
+        return name
+
 try:
     from utils.sitemap_processor import SitemapProcessor
 except ImportError:
@@ -266,15 +290,20 @@ class ProductFetcher(Spider):
                 if i > 0:
                     headers['Referer'] = urls_to_process[0]
                 
+                req_meta = {
+                    'url': url,
+                    'is_ashley': True,
+                    'chunk_id': self.chunk_id,
+                    'chunk_mode': self.chunk_mode
+                }
+                proxy = os.getenv('PROXY') or os.getenv('HTTPS_PROXY') or ''
+                if proxy:
+                    req_meta['proxy'] = proxy
+
                 yield Request(
                     url,
                     callback=self.parse_product_page_with_check,
-                    meta={
-                        'url': url,
-                        'is_ashley': True,
-                        'chunk_id': self.chunk_id,
-                        'chunk_mode': self.chunk_mode
-                    },
+                    meta=req_meta,
                     errback=self.handle_product_error,
                     priority=10,
                     dont_filter=True,  # Bypass Scrapy's dupefilter since we handle it
@@ -329,10 +358,15 @@ class ProductFetcher(Spider):
             if not self._should_schedule_url(url):
                 continue
             
+            pdp_meta = {'url': url, 'sitemap': sitemap_url}
+            proxy = os.getenv('PROXY') or os.getenv('HTTPS_PROXY') or ''
+            if proxy:
+                pdp_meta['proxy'] = proxy
+            
             yield Request(
                 url,
                 callback=self.parse_product_page_with_check,
-                meta={'url': url, 'sitemap': sitemap_url},
+                meta=pdp_meta,
                 errback=self.handle_product_error
             )
         
@@ -461,19 +495,14 @@ class ProductFetcher(Spider):
         content = {}
         try:
             script_full = response.xpath('//script[@data-hypernova-key="App"]').get()
-            if script_full:
-                m = re.search(r'<!--([\s\S]*?)-->', script_full)
-                raw = m.group(1).strip() if m else ''
-                if not raw:
-                    raw = (response.xpath('//script[@data-hypernova-key="App"]/text()').get() or '').strip()
-                    if raw.startswith('<!--'):
-                        raw = raw[4:]
-                    if raw.endswith('-->'):
-                        raw = raw[:-3]
-                    raw = raw.strip()
-                if raw:
-                    hypernova_data = json.loads(raw)
-                    content = hypernova_data.get('data', {}).get('content', {})
+            if script_full and '{' in script_full and '}' in script_full:
+                start = script_full.find('{')
+                end = script_full.rfind('}')
+                raw = script_full[start:end+1]
+                hypernova_data = json.loads(raw)
+                content = hypernova_data.get('data', {}).get('content', {})
+                if not content and 'content' in hypernova_data:
+                    content = hypernova_data.get('content', {})
         except Exception as e:
             self.logger.debug(f"Error parsing Hypernova script: {e}")
 
@@ -599,6 +628,14 @@ class ProductFetcher(Spider):
         if self.verbose and sku:
             self.logger.info(f"💾 Extracted product: {sku} - {item.get('Ref Product Name', '')[:50]}...")
             
+        if HAS_DB_QUEUE:
+            try:
+                prod_url = item.get("Ref Product URL") or getattr(self, "base_domain", "") or getattr(self, "website_url", "")
+                comp_name, cid = get_competitor_from_url(prod_url, default_name="Coleman Furniture", default_id=17028)
+                save_scraped_product(comp_name, cid, dict(item))
+            except Exception:
+                pass
+
         yield item
 
     def extract_collection_name(self, content, brand_name):
@@ -735,8 +772,23 @@ class ProductFetcher(Spider):
             if name:
                 return name
 
+        content = self.get_hypernova_content(response)
+        if content:
+            title = content.get('productInfo', {}).get('title') or content.get('productInfo', {}).get('name')
+            if title:
+                return str(title).strip()
+
+        for script in response.xpath('//script[@type="application/ld+json"]/text()').getall():
+            try:
+                data = json.loads(script)
+                if data.get('@type') in ('Product', 'ProductGroup') and data.get('name'):
+                    return str(data['name']).strip()
+            except Exception:
+                pass
+
         selectors = [
-            '//*[@id="contentId"]/div/div[1]/div[2]/div[2]/h1/text()'
+            '//*[@id="contentId"]/div/div[1]/div[2]/div[2]/h1/text()',
+            '//h1/text()',
         ]
         return self.extract_using_selectors(response, selectors)
     
@@ -946,6 +998,12 @@ class ProductFetcher(Spider):
             productId = selected_item.get('productId', '')
             if productId:
                 return str(productId)
+
+        content = self.get_hypernova_content(response)
+        if content:
+            pid = content.get('productInfo', {}).get('ProductId') or content.get('productInfo', {}).get('id')
+            if pid:
+                return str(pid)
 
         product_id = response.xpath('//div[@data-id]/@data-id').get()        
         if product_id:

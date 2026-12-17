@@ -13,6 +13,14 @@ on:
           - "API"
           - "Sitemap"
           - "Direct URLs"
+      scrape_mode:
+        description: "Scrape Mode: remaining (only unscraped pending URLs from DB) or full (all URLs)"
+        type: choice
+        required: true
+        default: "remaining"
+        options:
+          - "remaining"
+          - "full"
       ftp_filename:
         description: "CSV path on FTP server (e.g., input_urls/coleman FTP urls.csv or emma-mason.csv)"
         required: false
@@ -68,10 +76,10 @@ permissions:
 env:
   WEBSITE_URL:      "https://colemanfurniture.com"
   SOURCE_TYPE:      ${{ github.event.inputs.source_type }}
-  FTP_HOST:         ${{ secrets.FTP_HOST || 'ftp-sandbox.1sb.pp.ua' }}
+  FTP_HOST:         ${{ secrets.FTP_HOST }}
   FTP_PORT:         ${{ secrets.FTP_PORT || '21' }}
-  FTP_USER:         ${{ secrets.FTP_USER || 'onestop_ftp-sandbox' }}
-  FTP_PASS:         ${{ secrets.FTP_PASS || 'OneStop123' }}
+  FTP_USER:         ${{ secrets.FTP_USER }}
+  FTP_PASS:         ${{ secrets.FTP_PASS }}
   FTP_PATH:         ${{ secrets.FTP_PATH || '/scrap/' }}
   FTP_FILENAME:     ${{ github.event.inputs.ftp_filename }}
   BASE_API:         ${{ github.event.inputs.base_api }}
@@ -84,6 +92,12 @@ env:
   MAX_ROUNDS:       ${{ github.event.inputs.max_rounds }}
   CURRENT_ROUND:    ${{ github.event.inputs.current_round }}
   REMAINING_RUN_ID: ${{ github.event.inputs.remaining_run_id }}
+  SCRAPE_MODE:      ${{ github.event.inputs.scrape_mode || 'remaining' }}
+  MYSQL_HOST:       ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT:       ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER:       ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS:       ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB:         ${{ secrets.MYSQL_DB }}
 
 jobs:
 
@@ -132,7 +146,7 @@ jobs:
           if [ -f "colemanfurniture_brand_file_scraper/requirements.txt" ]; then
             pip install -r colemanfurniture_brand_file_scraper/requirements.txt
           else
-            pip install scrapy pandas lxml requests beautifulsoup4
+            pip install scrapy pandas lxml requests beautifulsoup4 pymysql
           fi
 
       - name: Build matrix
@@ -256,7 +270,7 @@ jobs:
           if [ -f "colemanfurniture_brand_file_scraper/requirements.txt" ]; then
             pip install -r colemanfurniture_brand_file_scraper/requirements.txt
           else
-            pip install scrapy pandas lxml requests beautifulsoup4
+            pip install scrapy pandas lxml requests beautifulsoup4 pymysql
           fi
 
       - name: Create output directory

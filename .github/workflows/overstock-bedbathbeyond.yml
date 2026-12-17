@@ -3,6 +3,14 @@ name: Overstock / Bed Bath & Beyond - Parallel Sitemap Scraper
 on:
   workflow_dispatch:
     inputs:
+      scrape_mode:
+        description: "Scrape Mode: 'remaining' (only pending/unscraped URLs in DB) or 'full' (all URLs)"
+        required: true
+        default: "remaining"
+        type: choice
+        options:
+          - remaining
+          - full
       url:
         description: "Base site URL"
         required: true
@@ -30,6 +38,14 @@ on:
       request_delay:
         description: "Delay between requests (seconds)"
         default: "1.0"
+
+env:
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
 
 jobs:
   plan:
@@ -96,7 +112,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests
+          pip install requests pymysql
 
       - name: Run Overstock scraper
         env:
@@ -108,6 +124,12 @@ jobs:
           MAX_URLS_PER_SITEMAP: ${{ github.event.inputs.urls_per_sitemap }}
           MAX_WORKERS: ${{ github.event.inputs.max_workers }}
           REQUEST_DELAY: ${{ github.event.inputs.request_delay }}
+          MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+          MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+          MYSQL_USER: ${{ secrets.MYSQL_USER }}
+          MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+          MYSQL_DB: ${{ secrets.MYSQL_DB }}
+          SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
         run: |
           echo "Starting Overstock scraper with configuration:"
           echo "CURR_URL: $CURR_URL"
