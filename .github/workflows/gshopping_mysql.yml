@@ -205,10 +205,6 @@ jobs:
             --products-per-hour "$PRODUCTS_PER_HOUR" \
             --max-runtime-hours "$MAX_RUNTIME_HOURS" \
             --worker-id "$SCRAPER_WORKER_ID" \
-            --start-sales "${{ github.event.inputs.start_sales }}" \
-            --start-id "${{ github.event.inputs.start_id }}" \
-            --end-sales "${{ github.event.inputs.end_sales }}" \
-            --end-id "${{ github.event.inputs.end_id }}"
 
   dispatch_next_round:
     needs: [plan, scrape]
