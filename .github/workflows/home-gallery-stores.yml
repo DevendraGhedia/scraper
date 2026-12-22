@@ -32,6 +32,11 @@ on:
         required: false
         default: "0.1"
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
 permissions:
   contents: read
   actions: write

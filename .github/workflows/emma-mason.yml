@@ -47,6 +47,11 @@ on:
         description: "Legacy: Max URLs per sitemap (0 = all)"
         default: "0"
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
 env:
   FTP_HOST: ${{ secrets.FTP_HOST }}
   FTP_PORT: ${{ secrets.FTP_PORT || '21' }}
@@ -164,7 +169,7 @@ jobs:
           scrape_mode = os.environ.get("SCRAPE_MODE", "remaining").strip().lower()
           if filter_pending_urls:
               try:
-                  urls = filter_pending_urls("Emma Mason", urls, competitor_id=17027, mode=scrape_mode)
+                  urls = filter_pending_urls("Emma Mason", urls, competitor_id=16060, mode=scrape_mode)
                   print(f"[{scrape_mode.upper()} MODE] URLs to scrape after DB filter: {len(urls):,}")
               except Exception as e:
                   print(f"DB URL filter failed ({e}), proceeding with all URLs")

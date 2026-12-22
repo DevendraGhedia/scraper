@@ -55,8 +55,14 @@ on:
         description: "Legacy: Max URLs per sitemap (0 = full scrape / unlimited)"
         default: "0"
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
 env:
   SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
+  BATCH_ID: ${{ github.event.inputs.batch_id || '' }}
   MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
   MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
   MYSQL_USER: ${{ secrets.MYSQL_USER }}
@@ -198,57 +204,70 @@ jobs:
               site_url = s["url"]
               site_sitemap = custom_sitemap if (custom_sitemap and len(selected) == 1) else s["sitemap_url"]
               site_master_file = f"all_urls_{site_key}.txt"
-              print(f"\n============================================================")
-              print(f" Discovering all product URLs from sitemap: {site_key} ({competitor})")
-              print(f" Base URL: {site_url}")
-              print(f" Sitemap: {site_sitemap}")
-              print(f"============================================================")
-
-              env_copy = os.environ.copy()
-              env_copy["CURR_URL"] = site_url
-              env_copy["SITE_NAME"] = site_key
-              env_copy["SITEMAP_URL"] = site_sitemap
-              env_copy["MASTER_URLS_FILE"] = site_master_file
-              env_copy["COLLECT_URLS_ONLY"] = "1"
-
-              res = subprocess.run([sys.executable, "drl/dlr_scraper.py"], env=env_copy)
-              if res.returncode != 0:
-                  print(f"⚠ Warning: URL collection for {site_key} returned code {res.returncode}")
-
-              if not os.path.exists(site_master_file):
-                  print(f"⚠ No URL file generated for {site_key}, creating empty file.")
-                  with open(site_master_file, "w") as f:
-                      pass
-
-              with open(site_master_file, "r", encoding="utf-8") as f:
-                  urls = [line.strip() for line in f if line.strip() and line.strip().startswith("http")]
-
-              print(f"✓ Discovered {len(urls):,} URLs from sitemap for {site_key}")
-
-              if max_total_urls > 0 and max_total_urls < len(urls):
-                  print(f"Limiting {site_key} to first {max_total_urls:,} URLs as requested")
-                  urls = urls[:max_total_urls]
-
               scrape_mode = os.environ.get("SCRAPE_MODE", "remaining").strip().lower()
+              canonical_name = {
+                  "discountlivingrooms": "Discount Living Rooms",
+                  "bedroomfurniturediscounts": "Bedroom Furniture Discounts",
+                  "diningroomsoutlet": "Dining Rooms Outlet",
+                  "tvstandsoutlet": "TV Stands Outlet"
+              }.get(site_key, competitor)
+              canonical_id = {
+                  "discountlivingrooms": 15311,
+                  "bedroomfurniturediscounts": 20604,
+                  "diningroomsoutlet": 19434,
+                  "tvstandsoutlet": 22109
+              }.get(site_key, None)
+
+              urls = []
               if scrape_mode == "remaining":
+                  batch_id = os.environ.get("BATCH_ID", "").strip()
+                  print(f"\n============================================================")
+                  print(f" [REMAINING MODE] Loading pending URLs directly from DB: {site_key} ({canonical_name}, cid={canonical_id}, batch={batch_id or 'all'})")
+                  print(f"============================================================")
                   try:
                       import db_queue
-                      canonical_name = {
-                          "discountlivingrooms": "Discount Living Rooms",
-                          "bedroomfurniturediscounts": "Bedroom Furniture Discounts",
-                          "diningroomsoutlet": "Dining Rooms Outlet",
-                          "tvstandsoutlet": "TV Stands Outlet"
-                      }.get(site_key, competitor)
-                      canonical_id = {
-                          "discountlivingrooms": 17025,
-                          "bedroomfurniturediscounts": 17024,
-                          "diningroomsoutlet": 17026,
-                          "tvstandsoutlet": 17031
-                      }.get(site_key, None)
-                      urls = db_queue.filter_pending_urls(canonical_name, urls, competitor_id=canonical_id, mode=scrape_mode)
-                      print(f"[{scrape_mode.upper()} MODE] {site_key} URLs to scrape after DB filter: {len(urls):,}")
+                      urls = db_queue.load_pending_urls_for_plan(
+                          competitor_name=canonical_name,
+                          competitor_id=canonical_id,
+                          batch_id=batch_id,
+                          limit=max_total_urls,
+                      )
+                      with open(site_master_file, "w", encoding="utf-8") as mf:
+                          mf.write("\n".join(urls))
+                      print(f"✓ Loaded {len(urls):,} pending URLs directly from competitor_urls for {site_key} (skipped sitemap fetch)")
                   except Exception as ex_db:
-                      print(f"⚠ Could not filter DB pending URLs ({ex_db}), using all URLs.")
+                      print(f"⚠ Failed to load pending URLs from DB ({ex_db}).")
+              else:
+                  print(f"\n============================================================")
+                  print(f" Discovering all product URLs from sitemap: {site_key} ({competitor})")
+                  print(f" Base URL: {site_url}")
+                  print(f" Sitemap: {site_sitemap}")
+                  print(f"============================================================")
+
+                  env_copy = os.environ.copy()
+                  env_copy["CURR_URL"] = site_url
+                  env_copy["SITE_NAME"] = site_key
+                  env_copy["SITEMAP_URL"] = site_sitemap
+                  env_copy["MASTER_URLS_FILE"] = site_master_file
+                  env_copy["COLLECT_URLS_ONLY"] = "1"
+
+                  res = subprocess.run([sys.executable, "drl/dlr_scraper.py"], env=env_copy)
+                  if res.returncode != 0:
+                      print(f"⚠ Warning: URL collection for {site_key} returned code {res.returncode}")
+
+                  if not os.path.exists(site_master_file):
+                      print(f"⚠ No URL file generated for {site_key}, creating empty file.")
+                      with open(site_master_file, "w") as f:
+                          pass
+
+                  with open(site_master_file, "r", encoding="utf-8") as f:
+                      urls = [line.strip() for line in f if line.strip() and line.strip().startswith("http")]
+
+                  print(f"✓ Discovered {len(urls):,} URLs from sitemap for {site_key}")
+
+                  if max_total_urls > 0 and max_total_urls < len(urls):
+                      print(f"Limiting {site_key} to first {max_total_urls:,} URLs as requested")
+                      urls = urls[:max_total_urls]
 
               print(f"Loaded {len(urls):,} URLs for {site_key} ({competitor})")
               site_data.append({
@@ -263,9 +282,11 @@ jobs:
           print(f"\nTotal product URLs across all selected sites: {total_all_urls:,}")
 
           if total_all_urls == 0:
-              print("All URLs already scraped in DB! No runners needed.")
+              print("No pending URLs found in DB! Writing empty manifest and exiting cleanly.")
+              with open("url_chunks/manifest.json", "w", encoding="utf-8") as mf:
+                  json.dump([], mf, indent=2)
               with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                  f.write("matrix=[]\n")
+                  f.write("matrix={\"include\":[]}\n")
                   f.write("total_urls=0\n")
                   f.write("chunk_count=0\n")
               sys.exit(0)
@@ -362,8 +383,10 @@ jobs:
         run: |
           python3 -c "
           import json, os
-          with open('url_chunks/manifest.json') as f:
-              manifest = json.load(f)
+          manifest = []
+          if os.path.exists('url_chunks/manifest.json'):
+              with open('url_chunks/manifest.json') as f:
+                  manifest = json.load(f)
           matrix_items = [{'chunk_id': item['chunk_id']} for item in manifest]
           matrix_json = json.dumps({'include': matrix_items})
           print(f'Total planned jobs across all sites: {len(matrix_items)}')
@@ -389,7 +412,7 @@ jobs:
 
   scrape:
     needs: plan
-    if: needs.plan.result == 'success' && needs.plan.outputs.matrix != ''
+    if: needs.plan.result == 'success' && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '{"include":[]}'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     name: "Scrape chunk ${{ matrix.chunk_id }}"

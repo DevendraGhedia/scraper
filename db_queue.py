@@ -374,17 +374,56 @@ def get_pending_urls_from_db(competitor_name, limit=0):
     """
     Directly query pending URLs for a competitor from `competitor_urls`.
     """
+    return load_pending_urls_for_plan(competitor_name=competitor_name, limit=limit)
+
+
+def load_pending_urls_for_plan(competitor_name=None, competitor_id=None, batch_id="", limit=0, source_type=""):
+    """
+    Load pending product URLs from `competitor_urls` for workflow `plan` jobs.
+    Priority:
+      1. If `batch_id` is set, return only rows tagged with that batch_id (status='pending').
+      2. Otherwise filter by competitor_id / competitor_name (status='pending').
+    Optional `source_type` filter: 'sitemap', 'sync' (non-sitemap), or exact source_type value.
+    """
     conn = None
     try:
         conn = get_connection()
         with conn.cursor() as cur:
-            sql = "SELECT url FROM competitor_urls WHERE competitor_name = %s AND status = 'pending'"
-            if limit > 0:
-                sql += f" LIMIT {int(limit)}"
-            cur.execute(sql, (competitor_name,))
-            return [row[0] for row in cur.fetchall()]
+            where = ["status = 'pending'"]
+            params = []
+
+            bid = str(batch_id or "").strip()
+            if bid:
+                where.append("batch_id = %s")
+                params.append(bid)
+            elif competitor_id and competitor_name:
+                where.append("(competitor_id = %s OR competitor_name = %s)")
+                params.extend([int(competitor_id), str(competitor_name)])
+            elif competitor_id:
+                where.append("competitor_id = %s")
+                params.append(int(competitor_id))
+            elif competitor_name:
+                where.append("competitor_name = %s")
+                params.append(str(competitor_name))
+            else:
+                return []
+
+            st = str(source_type or "").strip().lower()
+            if st == "sync":
+                where.append("source_type != 'sitemap'")
+            elif st and st != "all":
+                where.append("source_type = %s")
+                params.append(st)
+
+            sql = f"SELECT url FROM competitor_urls WHERE {' AND '.join(where)} ORDER BY id ASC"
+            if limit and int(limit) > 0:
+                sql += " LIMIT %s"
+                params.append(int(limit))
+
+            cur.execute(sql, tuple(params))
+            return [row[0].strip() for row in cur.fetchall() if row[0] and row[0].strip().startswith("http")]
     except Exception as e:
-        print(f"Error fetching pending URLs for {competitor_name}: {e}")
+        print(f"Error loading pending URLs for plan (cid={competitor_id}, name={competitor_name}, batch={batch_id}): {e}")
         return []
     finally:
         if conn:
@@ -397,17 +436,27 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="DB Queue & Scraped Data Manager")
     parser.add_argument("--competitor", type=str, help="Competitor name")
+    parser.add_argument("--competitor-id", type=int, default=0, help="Competitor ID")
+    parser.add_argument("--batch-id", type=str, default="", help="Batch ID tagged in competitor_urls")
+    parser.add_argument("--limit", type=int, default=0, help="Maximum URLs to load (0 = unlimited)")
+    parser.add_argument("--source-type", type=str, default="", help="Optional source_type filter (sync, sitemap, or exact value)")
     parser.add_argument("--get-pending", action="store_true", help="Print or export pending URLs from DB")
     parser.add_argument("--output", type=str, help="Output file to write pending URLs")
     args = parser.parse_args()
 
-    if args.competitor and args.get_pending:
-        urls = get_pending_urls_from_db(args.competitor)
-        print(f"[{args.competitor}] Found {len(urls):,} pending URLs in DB.")
+    if args.get_pending and (args.competitor or args.competitor_id or args.batch_id):
+        urls = load_pending_urls_for_plan(
+            competitor_name=args.competitor,
+            competitor_id=args.competitor_id or None,
+            batch_id=args.batch_id,
+            limit=args.limit,
+            source_type=args.source_type,
+        )
+        label = args.batch_id or args.competitor or f"cid={args.competitor_id}"
+        print(f"[{label}] Found {len(urls):,} pending URLs in DB.")
         if args.output:
-            with open(args.output, "w") as f:
-                for u in urls:
-                    f.write(u + "\n")
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write("\n".join(urls))
             print(f"Exported to {args.output}")
         else:
             for u in urls[:20]:
