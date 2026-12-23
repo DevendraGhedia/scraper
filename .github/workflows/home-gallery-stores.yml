@@ -32,6 +32,11 @@ on:
         required: false
         default: "0.1"
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
 permissions:
   contents: read
   actions: write
@@ -95,25 +100,61 @@ jobs:
           os.makedirs("url_chunks", exist_ok=True)
           urls = []
 
-          # Sitemap discovery
-          sitemap_index = "https://homegallerystores.com/sitemap/hgs/sitemap_index.xml.gz"
-          print(f"Discovering URLs directly from sitemap: {sitemap_index}")
-              headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-              req = urllib.request.Request(sitemap_index, headers=headers)
-              root = ET.fromstring(gzip.decompress(urllib.request.urlopen(req).read()))
+          # Sitemap discovery (via robots.txt first, fallback to known HGS index)
+          headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+          sitemap_candidates = []
+          try:
+              r_rob = urllib.request.Request("https://homegallerystores.com/robots.txt", headers=headers)
+              rob_txt = urllib.request.urlopen(r_rob, timeout=15).read().decode("utf-8", errors="ignore")
+              for ln in rob_txt.splitlines():
+                  ln = ln.strip()
+                  if ln.lower().startswith("sitemap:"):
+                      parts = ln.split(":", 1)[1].strip().split()
+                      if parts and parts[0].startswith("http"):
+                          sitemap_candidates.append(parts[0])
+          except Exception as rex:
+              print(f"robots.txt lookup skipped/failed: {rex}")
+          fallback_sm = "https://homegallerystores.com/sitemap/hgs/sitemap_index.xml.gz"
+          if fallback_sm not in sitemap_candidates:
+              sitemap_candidates.append(fallback_sm)
+
+          root = None
+          sitemap_index = sitemap_candidates[0]
+          for cand in sitemap_candidates:
+              try:
+                  print(f"Discovering URLs from sitemap: {cand}")
+                  req = urllib.request.Request(cand, headers=headers)
+                  raw_sm = urllib.request.urlopen(req, timeout=25).read()
+                  if raw_sm[:2] == b'\x1f\x8b':
+                      raw_sm = gzip.decompress(raw_sm)
+                  root = ET.fromstring(raw_sm)
+                  sitemap_index = cand
+                  break
+              except Exception as smex:
+                  print(f"Failed sitemap candidate {cand}: {smex}")
+
+          if root is not None:
               ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-              product_sitemaps = [sm.text.strip() for sm in root.findall(".//ns:loc", ns) if "sitemap_cat_" in sm.text]
+              product_sitemaps = [sm.text.strip() for sm in root.findall(".//ns:loc", ns) if sm.text and "sitemap_cat_" in sm.text]
 
               p_set = set()
               for sm_url in product_sitemaps:
                   try:
                       r2 = urllib.request.Request(sm_url, headers=headers)
-                      data = gzip.decompress(urllib.request.urlopen(r2).read())
+                      data = urllib.request.urlopen(r2, timeout=25).read()
+                      if data[:2] == b'\x1f\x8b':
+                          data = gzip.decompress(data)
                       sm_root = ET.fromstring(data)
                       for u in sm_root.findall(".//ns:loc", ns):
+                          if not u.text:
+                              continue
                           u_text = u.text.strip()
                           if not u_text.endswith(".htm") and not u_text.endswith(".html") and "/resources/" not in u_text:
                               p_set.add(u_text)
+                              if max_total_urls > 0 and len(p_set) >= max_total_urls:
+                                  break
+                      if max_total_urls > 0 and len(p_set) >= max_total_urls:
+                          break
                   except Exception as ex:
                       print(f"Error reading {sm_url}: {ex}")
               urls = sorted(list(p_set))
