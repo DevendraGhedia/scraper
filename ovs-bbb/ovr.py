@@ -736,44 +736,41 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
     stats['urls_processed'] += 1
 
 # ================= MAIN =================
-def get_sitemap_from_robots_txt():
+def get_sitemaps_from_robots_txt():
+    candidates = []
     try:
-        # Construct robots.txt URL
         robots_url = f"{CURR_URL}/robots.txt"
-
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-        response = requests.get(robots_url, headers=headers, timeout=10, verify=True)
-        
-        # Fetch the robots.txt content
-        # response = session.get(robots_url, timeout=15, verify=True)
-        # response.raise_for_status()
-     
-        # Extract Sitemap URL
-        sitemap_url = None
-        for line in response.text.split('\n'):
+        response = requests.get(robots_url, headers=headers, timeout=15, verify=True)
+
+        for line in response.text.splitlines():
+            line = line.strip()
             if line.lower().startswith('sitemap:'):
-                sitemap_url = line.split(':', 1)[1].strip()
-                break
-        
-        if sitemap_url:
-            print(f"Extracted Sitemap URL: {sitemap_url}")
-            return sitemap_url
+                tokens = line.split(':', 1)[1].strip().split()
+                if tokens and tokens[0].startswith('http') and tokens[0] not in candidates:
+                    candidates.append(tokens[0])
+
+        # Prefer site-specific /sitemaps/ index first (e.g., BBB /sitemaps/bedbathandbeyond/us/sitemap.xml)
+        candidates.sort(key=lambda u: (0 if '/sitemaps/' in u else 1))
+        if candidates:
+            log(f"Extracted Sitemap candidates from robots.txt: {candidates}")
         else:
-            print("No Sitemap directive found in robots.txt")
-            return None
-            
+            log("No Sitemap directive found in robots.txt", "WARNING")
     except requests.exceptions.RequestException as e:
-        print(f"Error fetching robots.txt: {e}")
-        return None
+        log(f"Error fetching robots.txt: {e}", "WARNING")
+    return candidates
 
 def main():
-    sitemap = get_sitemap_from_robots_txt()
+    sitemap_candidates = get_sitemaps_from_robots_txt()
+    for fallback in [f"{CURR_URL}/sitemap.xml", f"{CURR_URL}/sitemap_index.xml"]:
+        if CURR_URL and fallback not in sitemap_candidates:
+            sitemap_candidates.append(fallback)
     log("=" * 60)
-    log("Overstock Parallel Scraper")
+    log("Overstock / BBB Parallel Scraper")
     log(f"Timestamp: {SCRAPED_DATE}")
     log(f"Base URL: {CURR_URL}")
     log(f"API Base URL: {API_BASE_URL}")
-    log(f"Sitemap Index: {sitemap}")
+    log(f"Sitemap Candidates: {sitemap_candidates}")
     log(f"Sitemap Offset: {SITEMAP_OFFSET}")
     log(f"Max Sitemaps: {MAX_SITEMAPS if MAX_SITEMAPS > 0 else 'All'}")
     log(f"Max URLs per Sitemap: {MAX_URLS_PER_SITEMAP if MAX_URLS_PER_SITEMAP > 0 else 'All'}")
@@ -781,9 +778,13 @@ def main():
     log(f"Request Delay: {REQUEST_DELAY}s")
     log("=" * 60)
     
-    # Load sitemap index - NO HEADERS for sitemap
-    log(f"Loading sitemap index from {sitemap}")
-    index = load_xml(sitemap)
+    # Load sitemap index - try every robots.txt candidate until one succeeds
+    index = None
+    for sitemap in sitemap_candidates:
+        log(f"Loading sitemap index from {sitemap}")
+        index = load_xml(sitemap)
+        if index is not None:
+            break
     if index is None:
         log("Failed to load sitemap index", "ERROR")
         sys.exit(1)
