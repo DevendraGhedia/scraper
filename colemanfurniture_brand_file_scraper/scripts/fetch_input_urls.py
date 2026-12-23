@@ -155,28 +155,144 @@ def fetch_from_ftp(host: str, port: int, user: str, pass_: str, remote_dir: str,
     logger.info(f"Extracted {len(urls)} URLs from FTP file '{target_file}'")
     return urls
 
-def fetch_from_sitemap(sitemap_url: str) -> List[str]:
+def _is_product_url_candidate(url: str) -> bool:
+    """Return True if URL looks like a PDP rather than a multi-segment category/PLP URL."""
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    path = parsed.path.strip('/')
+    if not path or not path.endswith('.htm'):
+        return False
+    # Multi-segment paths (/bedroom-furniture/beds.htm) are category/PLP pages on Coleman
+    return '/' not in path
+
+
+def _extract_products_from_category(cat_url: str, max_urls: int = 5, _depth: int = 0) -> List[str]:
+    """Given a category URL, fetch the first category page (and 1 subcategory level if hub) and return product URLs."""
+    import requests
+    from bs4 import BeautifulSoup
+    from urllib.parse import urljoin, urlparse
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    }
+    products: List[str] = []
+    seen = set()
+    try:
+        logger.info(f"Extracting product URLs from category page: {cat_url}")
+        resp = requests.get(cat_url, headers=headers, timeout=20)
+        if resp.status_code != 200:
+            logger.warning(f"Category page returned HTTP {resp.status_code}: {cat_url}")
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        # 1. Direct product card links (Coleman/HGS pattern: a.link-product or .product-item-link)
+        for sel in ["a.link-product[href]", ".widget-product-list a[href$='.htm']", "a.product-item-link[href]"]:
+            for a in soup.select(sel):
+                href = urljoin(cat_url, a.get("href", "").strip()).split("#")[0].split("?")[0]
+                if _is_product_url_candidate(href) and href not in seen:
+                    seen.add(href)
+                    products.append(href)
+                    if max_urls > 0 and len(products) >= max_urls:
+                        return products
+
+        # 2. If hub category only had sub-category links, follow the first sub-category page
+        if not products and _depth < 1:
+            subcats: List[str] = []
+            base_host = urlparse(cat_url).netloc
+            for a in soup.find_all("a", href=True):
+                full = urljoin(cat_url, a["href"].strip()).split("?")[0].split("#")[0]
+                p = urlparse(full)
+                if p.netloc == base_host and full.endswith(".htm") and "/" in p.path.strip("/") and full != cat_url:
+                    if full not in subcats:
+                        subcats.append(full)
+            for sc in subcats[:3]:
+                found = _extract_products_from_category(sc, max_urls=max_urls, _depth=_depth + 1)
+                if found:
+                    return found
+    except Exception as e:
+        logger.warning(f"Error extracting products from category {cat_url}: {e}")
+    return products
+
+
+def fetch_from_sitemap(sitemap_url: str, website_url: str = "", max_urls: int = 0) -> List[str]:
     from utils.sitemap_processor import SitemapProcessor
-    logger.info(f"Fetching sitemap from: {sitemap_url}")
     processor = SitemapProcessor()
-    
-    all_sitemaps = processor.extract_all_sitemaps(sitemap_url)
+
+    resolved_sitemap = (sitemap_url or "").strip()
+    if website_url:
+        try:
+            robots_sm = processor.get_sitemap_from_robots(website_url)
+            if robots_sm:
+                resolved_sitemap = robots_sm
+        except Exception as e:
+            logger.warning(f"robots.txt discovery skipped for {website_url}: {e}")
+
+    logger.info(f"Fetching sitemap from: {resolved_sitemap}")
+    all_sitemaps = processor.extract_all_sitemaps(resolved_sitemap)
     logger.info(f"Found {len(all_sitemaps)} sitemaps/URLs from main sitemap")
-    
-    product_urls = []
-    for sm in all_sitemaps:
-        if sm.startswith("http"):
-            if any(sm.endswith(ext) for ext in [".xml", ".xml.gz", ".gz"]) or "sitemap" in sm.lower():
-                try:
-                    sub_urls = processor.extract_all_sitemaps(sm)
-                    for u in sub_urls:
-                        if u.startswith("http") and not any(u.endswith(ext) for ext in [".xml", ".xml.gz", ".gz"]):
+
+    # Prioritize category product sitemaps (sitemap_cat_*, product) before PLP/CMS sitemaps
+    def _sm_priority(sm_url: str) -> int:
+        low = sm_url.lower()
+        if "sitemap_cat_" in low or "product" in low:
+            return 0
+        if "sitemap_plp" in low or "category" in low:
+            return 2
+        if any(x in low for x in ("sitemap_cms", "sitemap_family", "sitemap_manufacturer")):
+            return 3
+        return 1
+
+    ordered_sitemaps = sorted(all_sitemaps, key=_sm_priority)
+
+    product_urls: List[str] = []
+    seen = set()
+    category_candidates: List[str] = []
+
+    for sm in ordered_sitemaps:
+        if not sm.startswith("http"):
+            continue
+        if any(sm.endswith(ext) for ext in [".xml", ".xml.gz", ".gz"]) or "sitemap" in sm.lower():
+            if _sm_priority(sm) == 3 and max_urls > 0:
+                continue
+            try:
+                sub_urls = processor.extract_all_sitemaps(sm)
+                is_plp_sm = ("sitemap_plp" in sm.lower() or "category" in sm.lower())
+                for u in sub_urls:
+                    if not u.startswith("http") or any(u.endswith(ext) for ext in [".xml", ".xml.gz", ".gz"]):
+                        continue
+                    if is_plp_sm or not _is_product_url_candidate(u):
+                        category_candidates.append(u)
+                    else:
+                        if u not in seen:
+                            seen.add(u)
                             product_urls.append(u)
-                except Exception as e:
-                    logger.warning(f"Error extracting sub-sitemap {sm}: {e}")
+                            if max_urls > 0 and len(product_urls) >= max_urls:
+                                logger.info(f"Reached max_urls={max_urls}; stopping sitemap scan early")
+                                return product_urls
+            except Exception as e:
+                logger.warning(f"Error extracting sub-sitemap {sm}: {e}")
+        else:
+            if _is_product_url_candidate(sm):
+                if sm not in seen:
+                    seen.add(sm)
+                    product_urls.append(sm)
+                    if max_urls > 0 and len(product_urls) >= max_urls:
+                        return product_urls
             else:
-                product_urls.append(sm)
-                
+                category_candidates.append(sm)
+
+    # Fallback: if sitemap yielded category URL(s) instead of direct products, take the first category & extract products from it
+    if len(product_urls) == 0 and category_candidates:
+        limit = max_urls if max_urls > 0 else 5
+        for cat_u in category_candidates[:5]:
+            extracted = _extract_products_from_category(cat_u, max_urls=limit)
+            for u in extracted:
+                if u not in seen:
+                    seen.add(u)
+                    product_urls.append(u)
+            if len(product_urls) >= limit:
+                break
+
     logger.info(f"Extracted total {len(product_urls)} product URLs from sitemap")
     return product_urls
 
@@ -243,7 +359,9 @@ def main():
     parser.add_argument("--ftp-filename", default="", help="Specific CSV filename on FTP server")
     
     # Sitemap args
+    parser.add_argument("--website-url", default="", help="Base website URL for robots.txt sitemap discovery")
     parser.add_argument("--sitemap-url", default="https://colemanfurniture.com/sitemap/sitemap_index.xml.gz", help="Sitemap XML URL")
+    parser.add_argument("--max-urls", type=int, default=0, help="Max total URLs to collect (0 = unlimited)")
     
     # API args
     parser.add_argument("--base-api", default="https://colemanfurniture.com/manufacturer/detail/250", help="Base API endpoint")
@@ -274,7 +392,7 @@ def main():
             target_filename=args.ftp_filename
         )
     elif source == "sitemap":
-        urls = fetch_from_sitemap(sitemap_url=args.sitemap_url)
+        urls = fetch_from_sitemap(sitemap_url=args.sitemap_url, website_url=args.website_url, max_urls=args.max_urls)
     elif source == "api":
         urls = fetch_from_api(
             base_api=args.base_api,
