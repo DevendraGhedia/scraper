@@ -23,6 +23,16 @@ import re
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    from db_queue import filter_pending_urls, save_scraped_product
+    HAS_DB_QUEUE = True
+except Exception:
+    HAS_DB_QUEUE = False
+
 # Configure logging
 logger = logging.getLogger("ashley_direct")
 logger.setLevel(logging.INFO)
@@ -151,12 +161,30 @@ class AshleyDirectScraper:
 
         return None
 
+    def get_sitemap_index_from_robots(self) -> str:
+        """Fetch robots.txt on ashleyfurniture.com and return the Sitemap URL if declared."""
+        robots_url = f"{BASE_URL}/robots.txt"
+        try:
+            resp = self.fetch_with_retry(robots_url)
+            if resp and resp.text:
+                for line in resp.text.splitlines():
+                    ln = line.strip()
+                    if ln.lower().startswith("sitemap:"):
+                        tokens = ln.split(":", 1)[1].strip().split()
+                        if tokens and tokens[0].startswith("http"):
+                            logger.info(f"Found sitemap index in robots.txt: {tokens[0]}")
+                            return tokens[0]
+        except Exception as e:
+            logger.warning(f"robots.txt lookup failed, falling back to default: {e}")
+        return SITEMAP_INDEX_URL
+
     def get_product_sitemap_urls(self, specific_indices: Optional[List[int]] = None) -> List[str]:
-        """Fetch sitemap index and return product sub-sitemap URLs."""
-        logger.info(f"Fetching sitemap index: {SITEMAP_INDEX_URL}")
-        resp = self.fetch_with_retry(SITEMAP_INDEX_URL)
+        """Fetch sitemap index (via robots.txt first) and return product sub-sitemap URLs."""
+        index_url = self.get_sitemap_index_from_robots()
+        logger.info(f"Fetching sitemap index: {index_url}")
+        resp = self.fetch_with_retry(index_url)
         if not resp:
-            logger.error(f"Failed to fetch sitemap index from {SITEMAP_INDEX_URL}")
+            logger.error(f"Failed to fetch sitemap index from {index_url}")
             all_sitemaps = [f"https://www.ashleyfurniture.com/sitemap_{i}-product.xml" for i in range(7)]
         else:
             try:
@@ -473,6 +501,29 @@ class AshleyDirectScraper:
                 with open(self.output_file, "a", newline="", encoding="utf-8") as f:
                     writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
                     writer.writerow(item)
+                if HAS_DB_QUEUE:
+                    try:
+                        save_scraped_product("Ashley", 20595, {
+                            "url": item.get("Ref Product URL", ""),
+                            "product_id": item.get("Ref Product ID", ""),
+                            "variant_id": item.get("Ref Variant ID", ""),
+                            "category": item.get("Ref Category", ""),
+                            "category_url": item.get("Ref Category URL", ""),
+                            "brand": item.get("Ref Brand Name", ""),
+                            "name": item.get("Ref Product Name", ""),
+                            "sku": item.get("Ref SKU", ""),
+                            "mpn": item.get("Ref MPN", ""),
+                            "gtin": item.get("Ref GTIN", ""),
+                            "price": item.get("Ref Price", ""),
+                            "image": item.get("Ref Main Image", ""),
+                            "quantity": item.get("Ref Quantity", ""),
+                            "group_attr_1": item.get("Ref Group Attr 1", ""),
+                            "group_attr_2": item.get("Ref Group Attr 2", ""),
+                            "status": item.get("Ref Status", ""),
+                            "date_scraped": item.get("Date Scrapped", ""),
+                        })
+                    except Exception:
+                        pass
                 with self.state_lock:
                     self.scraped_count += 1
                     if self.max_products > 0 and self.scraped_count >= self.max_products:
