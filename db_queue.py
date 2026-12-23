@@ -8,8 +8,10 @@ Integrates directly with:
 
 import os
 import sys
+import csv
 import json
 import time
+import hashlib
 from datetime import datetime
 import pymysql
 
@@ -42,6 +44,11 @@ COMPETITOR_ID_MAP = {
     "bed bath & beyond": 19034,
     "overstock": 16167,
     "grayson living": 20013,
+    "walmart": 19877,
+    "ashley": 20595,
+    "ashley furniture": 20595,
+    "amazon": 2392089,
+    "amazon us": 2392089,
 }
 
 DOMAIN_TO_COMPETITOR = {
@@ -63,6 +70,9 @@ DOMAIN_TO_COMPETITOR = {
     "englishelm.com": ("English Elm", 20492),
     "afastores.com": ("AFA Stores", 19894),
     "graysonliving.com": ("Grayson Living", 20013),
+    "walmart.com": ("Walmart", 19877),
+    "ashleyfurniture.com": ("Ashley", 20595),
+    "amazon.com": ("Amazon US", 2392089),
 }
 
 def resolve_competitor_id(competitor_name, competitor_id=None):
@@ -194,9 +204,10 @@ def filter_pending_urls(competitor_name, urls, competitor_id=None, mode=None):
     """
     Given a list of URLs:
     1. Determines each URL's canonical competitor dynamically from the URL domain.
-    2. Registers all new incoming URLs into `competitor_urls` as 'pending' under their canonical competitor.
-    3. Depending on `mode` ('remaining' vs 'full'):
-       - 'remaining' (default): returns ONLY URLs that have NOT yet been marked 'scraped' in DB.
+    2. Checks already-scraped URLs in `competitor_scraped_products` (by url_hash) and `competitor_urls`.
+    3. Registers only unscraped incoming URLs into `competitor_urls` as 'pending' under their canonical competitor.
+    4. Depending on `mode` ('remaining' vs 'full'):
+       - 'remaining' (default): returns ONLY URLs that have NOT yet been scraped in DB.
        - 'full': returns ALL URLs (for full re-scraping).
     """
     if not urls:
@@ -211,44 +222,46 @@ def filter_pending_urls(competitor_name, urls, competitor_id=None, mode=None):
     try:
         conn = get_connection()
         with conn.cursor() as cur:
-            # 1. Register newly discovered URLs into competitor_urls as 'pending'
-            # (INSERT IGNORE preserves existing URLs and their statuses)
+            scraped_hashes = set()
+            if mode not in ("full", "all", "force_all"):
+                url_hashes = [hashlib.sha256(str(u).strip().encode("utf-8")).hexdigest() for u in urls if u]
+                for i in range(0, len(url_hashes), 500):
+                    h_chunk = url_hashes[i:i + 500]
+                    ph = ",".join(["%s"] * len(h_chunk))
+                    cur.execute(f"SELECT url_hash FROM competitor_scraped_products WHERE url_hash IN ({ph})", tuple(h_chunk))
+                    for row in cur.fetchall():
+                        scraped_hashes.add(row[0])
+                    cur.execute(f"SELECT url_hash FROM competitor_urls WHERE url_hash IN ({ph}) AND status = 'scraped'", tuple(h_chunk))
+                    for row in cur.fetchall():
+                        scraped_hashes.add(row[0])
+
+            # Register unscraped URLs (or all URLs in full mode) into competitor_urls as 'pending'
+            pending_urls = []
+            to_insert = []
+            for u in urls:
+                u_str = str(u).strip()
+                if not u_str:
+                    continue
+                h = hashlib.sha256(u_str.encode("utf-8")).hexdigest()
+                if mode not in ("full", "all", "force_all") and h in scraped_hashes:
+                    continue
+                pending_urls.append(u_str)
+                c_name, c_id = get_competitor_from_url(u_str, default_name=competitor_name, default_id=competitor_id)
+                to_insert.append((c_name, c_id, u_str, "pending"))
+
             batch_size = 1000
-            for i in range(0, len(urls), batch_size):
-                chunk = urls[i:i + batch_size]
-                values = []
-                for u in chunk:
-                    c_name, c_id = get_competitor_from_url(u, default_name=competitor_name, default_id=competitor_id)
-                    values.append((c_name, c_id, u, "pending"))
+            for i in range(0, len(to_insert), batch_size):
                 insert_sql = """
                 INSERT IGNORE INTO competitor_urls (competitor_name, competitor_id, url, status)
                 VALUES (%s, %s, %s, %s)
                 """
-                cur.executemany(insert_sql, values)
+                cur.executemany(insert_sql, to_insert[i:i + batch_size])
 
-            # 2. If 'full' scraping requested, return all URLs
             if mode in ("full", "all", "force_all"):
                 print(f"[{competitor_name or 'All'}] Scrape Mode: FULL. Total URLs to scrape: {len(urls):,}")
                 return urls
 
-            # 3. If 'remaining' mode (default), fetch URLs already marked 'scraped'
-            competitors_in_chunk = set()
-            for u in urls:
-                c_name, _ = get_competitor_from_url(u, default_name=competitor_name, default_id=competitor_id)
-                competitors_in_chunk.add(c_name)
-
-            scraped_set = set()
-            for c_name in competitors_in_chunk:
-                cur.execute("""
-                    SELECT url FROM competitor_urls 
-                    WHERE competitor_name = %s AND status = 'scraped'
-                """, (c_name,))
-                for row in cur.fetchall():
-                    scraped_set.add(row[0])
-
-            pending_urls = [u for u in urls if u not in scraped_set]
-            comp_display = ", ".join(sorted(competitors_in_chunk)) if competitors_in_chunk else (competitor_name or "All")
-            print(f"[{comp_display}] Scrape Mode: REMAINING. Total: {len(urls):,} | Already Scraped: {len(urls) - len(pending_urls):,} | Pending: {len(pending_urls):,}")
+            print(f"[{competitor_name or 'All'}] Scrape Mode: REMAINING. Total: {len(urls):,} | Already Scraped: {len(urls) - len(pending_urls):,} | Pending: {len(pending_urls):,}")
             return pending_urls
 
     except Exception as e:
@@ -272,9 +285,9 @@ def save_scraped_product(competitor_name, competitor_id, product_data):
 
 def save_scraped_products_batch(competitor_name, competitor_id, products_list):
     """
-    Directly saves a batch of scraped product dictionaries to `competitor_scraped_products`
-    and marks their URLs as 'scraped' in `competitor_urls`.
-    Dynamically maps competitor name strictly from the product URL.
+    Directly saves a batch of scraped product dictionaries to `competitor_scraped_products`,
+    updates any linked `cm_pr_product_links` rows to 'scraped_ready_for_cm', and removes
+    the scraped URLs from `competitor_urls`.
     """
     if not products_list:
         return True
@@ -284,7 +297,7 @@ def save_scraped_products_batch(competitor_name, competitor_id, products_list):
         conn = get_connection()
         with conn.cursor() as cur:
             prod_values = []
-            url_values = []
+            saved_hashes = []
 
             for p in products_list:
                 url = (
@@ -293,71 +306,101 @@ def save_scraped_products_batch(competitor_name, competitor_id, products_list):
                 )
                 if not url or not str(url).startswith("http"):
                     continue
-                url = str(url).strip()
+                url = str(url).strip()[:1000]
 
                 c_name, cid = get_competitor_from_url(url, default_name=competitor_name, default_id=competitor_id)
 
-                name = clean_val(p.get("name") or p.get("Ref Product Name") or p.get("product_name") or p.get("title") or "Product", 512)
+                name = clean_val(p.get("name") or p.get("Ref Product Name") or p.get("product_name") or p.get("title") or "Product", 512) or "Product"
                 p_id = clean_val(p.get("product_id") or p.get("Ref Product ID") or p.get("id"), 128)
                 v_id = clean_val(p.get("variant_id") or p.get("Ref Variant ID") or p.get("Ref Varient ID"), 128)
                 sku = clean_val(p.get("sku") or p.get("Ref SKU"), 256)
                 brand = clean_val(p.get("brand") or p.get("Ref Brand Name") or p.get("brand_name"), 256)
                 cat = clean_val(p.get("category") or p.get("Ref Category"), 256)
-                cat_url = clean_val(p.get("category_url") or p.get("Ref Category URL"), 512)
+                cat_url = clean_val(p.get("category_url") or p.get("Ref Category URL"), 1000)
                 mpn = clean_val(p.get("mpn") or p.get("Ref MPN"), 256)
                 gtin = clean_val(p.get("gtin") or p.get("Ref GTIN") or p.get("upc"), 128)
                 price = clean_price(p.get("price") or p.get("Ref Price") or p.get("sale_price"))
-                image = clean_val(p.get("image") or p.get("Ref Main Image") or p.get("main_image"), 1024)
+                image = clean_val(p.get("image") or p.get("Ref Main Image") or p.get("main_image"))
                 qty = clean_val(p.get("quantity") or p.get("Ref Quantity") or p.get("qty"), 64)
                 attr1 = clean_val(p.get("group_attr_1") or p.get("Ref Group Attr 1"), 256)
                 attr2 = clean_val(p.get("group_attr_2") or p.get("Ref Group Attr 2"), 256)
-                status = clean_val(p.get("status") or p.get("Ref Status") or "In Stock", 64)
+                status = clean_val(p.get("status") or p.get("Ref Status") or "In Stock", 64) or "In Stock"
                 date_scraped = clean_date(p.get("date_scraped") or p.get("Date Scrapped") or p.get("date"))
 
-                raw_json = json.dumps(p)
+                add_raw = p.get("additional_data") or p.get("Additional Product Data")
+                add_json = None
+                if isinstance(add_raw, (dict, list)):
+                    add_json = json.dumps(add_raw)
+                elif isinstance(add_raw, str) and add_raw.strip():
+                    try:
+                        json.loads(add_raw.strip())
+                        add_json = add_raw.strip()
+                    except Exception:
+                        add_json = json.dumps({"raw": add_raw.strip()})
+
+                raw_json = json.dumps(p, default=str)
 
                 prod_values.append((
                     c_name, cid, url, p_id, v_id,
                     cat, cat_url, brand, name, sku, mpn, gtin,
                     price, image, qty, attr1, attr2, status,
-                    raw_json, date_scraped
+                    add_json, raw_json, date_scraped
                 ))
-                url_values.append((c_name, cid, url, "scraped", date_scraped))
+                saved_hashes.append(hashlib.sha256(url.encode("utf-8")).hexdigest())
 
             if not prod_values:
                 return True
 
-            # Insert/update competitor_scraped_products
+            # 1. Insert/update competitor_scraped_products
             sql_p = """
             INSERT INTO competitor_scraped_products (
                 competitor_name, competitor_id, product_url, product_id, variant_id,
                 category, category_url, brand_name, product_name, sku, mpn, gtin,
                 price, main_image, quantity, group_attr_1, group_attr_2, status,
-                raw_row, date_scraped
+                additional_data, raw_row, date_scraped
             ) VALUES (
                 %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s, %s
             )
             ON DUPLICATE KEY UPDATE
+                competitor_name = VALUES(competitor_name),
+                competitor_id = COALESCE(VALUES(competitor_id), competitor_scraped_products.competitor_id),
+                product_id = COALESCE(VALUES(product_id), competitor_scraped_products.product_id),
+                variant_id = COALESCE(VALUES(variant_id), competitor_scraped_products.variant_id),
+                category = COALESCE(VALUES(category), competitor_scraped_products.category),
+                category_url = COALESCE(VALUES(category_url), competitor_scraped_products.category_url),
+                brand_name = COALESCE(VALUES(brand_name), competitor_scraped_products.brand_name),
                 product_name = VALUES(product_name),
                 sku = COALESCE(VALUES(sku), competitor_scraped_products.sku),
+                mpn = COALESCE(VALUES(mpn), competitor_scraped_products.mpn),
+                gtin = COALESCE(VALUES(gtin), competitor_scraped_products.gtin),
                 price = COALESCE(VALUES(price), competitor_scraped_products.price),
-                status = VALUES(status),
                 main_image = COALESCE(VALUES(main_image), competitor_scraped_products.main_image),
+                quantity = COALESCE(VALUES(quantity), competitor_scraped_products.quantity),
+                group_attr_1 = COALESCE(VALUES(group_attr_1), competitor_scraped_products.group_attr_1),
+                group_attr_2 = COALESCE(VALUES(group_attr_2), competitor_scraped_products.group_attr_2),
+                status = VALUES(status),
+                additional_data = COALESCE(VALUES(additional_data), competitor_scraped_products.additional_data),
+                raw_row = VALUES(raw_row),
                 date_scraped = VALUES(date_scraped),
                 updated_at = CURRENT_TIMESTAMP;
             """
             cur.executemany(sql_p, prod_values)
 
-            # Insert/update competitor_urls to 'scraped'
-            sql_u = """
-            INSERT INTO competitor_urls (competitor_name, competitor_id, url, status, last_scraped_at)
-            VALUES (%s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                status = 'scraped',
-                last_scraped_at = VALUES(last_scraped_at);
-            """
-            cur.executemany(sql_u, url_values)
+            # 2. Update any linked cm_pr_product_links and DELETE scraped URLs from competitor_urls
+            unique_hashes = list(dict.fromkeys(saved_hashes))
+            for i in range(0, len(unique_hashes), 500):
+                h_chunk = unique_hashes[i:i + 500]
+                ph = ",".join(["%s"] * len(h_chunk))
+                cur.execute(f"SELECT id FROM competitor_urls WHERE url_hash IN ({ph})", tuple(h_chunk))
+                url_ids = [r[0] for r in cur.fetchall()]
+                if url_ids:
+                    id_ph = ",".join(["%s"] * len(url_ids))
+                    cur.execute(
+                        f"UPDATE cm_pr_product_links SET cm_match_status = 'scraped_ready_for_cm', updated_at = CURRENT_TIMESTAMP WHERE competitor_url_id IN ({id_ph})",
+                        tuple(url_ids),
+                    )
+                cur.execute(f"DELETE FROM competitor_urls WHERE url_hash IN ({ph})", tuple(h_chunk))
 
             return True
     except Exception as e:
@@ -369,6 +412,71 @@ def save_scraped_products_batch(competitor_name, competitor_id, products_list):
                 conn.close()
             except Exception:
                 pass
+
+
+def ingest_csv_to_db(csv_path, competitor_name=None, competitor_id=None, batch_size=500):
+    """
+    Ingests a merged scraper output CSV into `competitor_scraped_products` and removes
+    those scraped URLs from `competitor_urls`.
+    """
+    if not csv_path or not os.path.exists(csv_path):
+        print(f"CSV file not found for ingestion: {csv_path}")
+        return 0
+
+    rows = []
+    with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            u = (
+                row.get("url") or row.get("Ref Product URL") or row.get("product_url") or
+                row.get("link") or row.get("item_url") or ""
+            ).strip()
+            if u.startswith("http"):
+                rows.append(row)
+
+    if not rows:
+        print(f"No scraped rows found in {csv_path}")
+        return 0
+
+    total_saved = 0
+    for i in range(0, len(rows), batch_size):
+        chunk = rows[i:i + batch_size]
+        if save_scraped_products_batch(competitor_name, competitor_id, chunk):
+            total_saved += len(chunk)
+
+    print(f"[{competitor_name or 'CSV'}] Ingested {total_saved:,} scraped row(s) into competitor_scraped_products and removed scraped URLs from competitor_urls.")
+    return total_saved
+
+def mark_url_failed(url, error_message="", max_retries=3):
+    """Increment retry_count on a failed competitor_urls row and mark status='failed' once max_retries is reached."""
+    if not url:
+        return False
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE competitor_urls
+                SET retry_count = COALESCE(retry_count, 0) + 1,
+                    status = CASE WHEN COALESCE(retry_count, 0) + 1 >= %s THEN 'failed' ELSE 'pending' END,
+                    error_message = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE url = %s AND status IN ('pending', 'scraping')
+                """,
+                (int(max_retries), str(error_message or "fetch_failed")[:1000], str(url).strip()[:1000]),
+            )
+            return True
+    except Exception as e:
+        print(f"Error marking failed URL {url}: {e}")
+        return False
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 
 def get_pending_urls_from_db(competitor_name, limit=0):
     """
@@ -442,9 +550,12 @@ if __name__ == "__main__":
     parser.add_argument("--source-type", type=str, default="", help="Optional source_type filter (sync, sitemap, or exact value)")
     parser.add_argument("--get-pending", action="store_true", help="Print or export pending URLs from DB")
     parser.add_argument("--output", type=str, help="Output file to write pending URLs")
+    parser.add_argument("--ingest-csv", type=str, default="", help="Ingest a scraped product CSV into competitor_scraped_products and remove URLs from competitor_urls")
     args = parser.parse_args()
 
-    if args.get_pending and (args.competitor or args.competitor_id or args.batch_id):
+    if args.ingest_csv:
+        ingest_csv_to_db(args.ingest_csv, competitor_name=args.competitor, competitor_id=args.competitor_id or None)
+    elif args.get_pending and (args.competitor or args.competitor_id or args.batch_id):
         urls = load_pending_urls_for_plan(
             competitor_name=args.competitor,
             competitor_id=args.competitor_id or None,
