@@ -182,6 +182,8 @@ jobs:
 
             python colemanfurniture_brand_file_scraper/scripts/fetch_input_urls.py \
               --source-type "${{ env.SOURCE_TYPE }}" \
+              --website-url "${{ env.WEBSITE_URL }}" \
+              --max-urls "${{ github.event.inputs.max_total_urls || '0' }}" \
               --ftp-host "${{ env.FTP_HOST }}" \
               --ftp-port "${{ env.FTP_PORT }}" \
               --ftp-user "${{ env.FTP_USER }}" \
