@@ -621,6 +621,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install DB dependency
+        run: pip install pymysql
+
       - name: Download all chunks
         uses: actions/download-artifact@v4
         with:
@@ -704,13 +707,19 @@ jobs:
             URL_COUNT=$(wc -l < "$URL_FILE" | tr -d ' ')
             echo "✓ Unique sitemap URLs for $SITE: $URL_COUNT"
 
-            # 3. Determine Competitor name for FTP
+            # 3. Determine Competitor name for FTP & canonical DB fields
             case "$SITE" in
-              bedroomfurniturediscounts) COMPETITOR="Bedroomfurniturediscounts" ;;
-              diningroomsoutlet)         COMPETITOR="DiningRoomsOutlet" ;;
-              tvstandsoutlet)            COMPETITOR="TvStandsOutlet" ;;
-              *)                         COMPETITOR="DiscountLivingRooms" ;;
+              bedroomfurniturediscounts) COMPETITOR="Bedroomfurniturediscounts"; DB_COMP="Bedroom Furniture Discounts"; DB_CID="20604" ;;
+              diningroomsoutlet)         COMPETITOR="DiningRoomsOutlet"; DB_COMP="Dining Rooms Outlet"; DB_CID="19434" ;;
+              tvstandsoutlet)            COMPETITOR="TvStandsOutlet"; DB_COMP="TV Stands Outlet"; DB_CID="22109" ;;
+              *)                         COMPETITOR="DiscountLivingRooms"; DB_COMP="Discount Living Rooms"; DB_CID="15311" ;;
             esac
+
+            # 3b. Ensure merged CSV rows are saved to competitor_scraped_products & removed from competitor_urls
+            if [ -f "$OUTPUT_FILE" ] && [ -s "$OUTPUT_FILE" ] && [ -n "$MYSQL_HOST" ]; then
+              echo "Syncing $OUTPUT_FILE to MySQL (competitor_scraped_products + cleanup competitor_urls)..."
+              python3 db_queue.py --ingest-csv "$OUTPUT_FILE" --competitor "$DB_COMP" --competitor-id "$DB_CID" || true
+            fi
 
             # 4. Prepare standard FTP directory structure
             INPUT_DIR="ftp_output/${COMPETITOR}/${DATE}/input"
