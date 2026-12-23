@@ -7,7 +7,7 @@ import threading
 import requests
 import re
 import json
-from typing import Optional, List, Dict, Any, Set
+from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,61 +16,10 @@ from urllib.parse import urlparse
 from pathlib import Path
 import urllib3
 
-try:
-    from curl_cffi import requests as cc_requests
-    HAS_CURL_CFFI = True
-except ImportError:
-    cc_requests = None
-    HAS_CURL_CFFI = False
-
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 class WalmartScraper:
-
-    # ============================================================
-    #  Furniture Whitelist Configuration (Always Furniture Only)
-    # ============================================================
-
-    FURNITURE_TOKENS: Set[str] = {
-        # Bedroom
-        "bed", "beds", "bedroom", "headboard", "headboards", "footboard", "footboards",
-        "nightstand", "nightstands", "dresser", "dressers", "chest", "chests", "armoire",
-        "armoires", "wardrobe", "wardrobes", "mattress", "mattresses", "futon", "futons",
-        "daybed", "daybeds", "trundle", "crib", "cribs", "bassinet", "bassinets",
-        # Living Room & Seating
-        "sofa", "sofas", "couch", "couches", "loveseat", "loveseats", "sectional", "sectionals",
-        "recliner", "recliners", "reclining", "ottoman", "ottomans", "pouf", "poufs",
-        "chaise", "chaises", "armchair", "armchairs", "rocker", "glider",
-        # Dining & Kitchen
-        "sideboard", "sideboards", "buffet", "buffets", "credenza", "credenzas", "hutch", "hutches",
-        "server", "servers", "barstool", "barstools", "bistro",
-        # Tables, Storage & Office
-        "table", "tables", "chair", "chairs", "bench", "benches", "stool", "stools",
-        "bookcase", "bookcases", "bookshelf", "bookshelves", "cabinet", "cabinets",
-        "desk", "desks", "vanity", "vanities", "furniture"
-    }
-
-    FURNITURE_PHRASES: List[str] = [
-        "dining-table", "dining-chair", "dining-set", "kitchen-table", "coffee-table",
-        "end-table", "side-table", "console-table", "accent-table", "accent-chair",
-        "tv-stand", "media-console", "entertainment-center", "hall-tree", "shoe-rack",
-        "coat-rack", "storage-bench", "bunk-bed", "loft-bed", "box-spring", "living-room",
-        "dining-room", "home-office", "patio-furniture", "outdoor-furniture", "kids-furniture"
-    ]
-
-    FURNITURE_BRANDS: List[str] = [
-        "ashley", "modway", "coaster", "sauder", "zinus", "dhp", "hillsdale",
-        "walker-edison", "homestyles", "flash-furniture", "furniture-of-america",
-        "steve-silver", "homelegance", "linon", "baxton-studio", "acme-furniture",
-        "better-homes-gardens", "mainstays"
-    ]
-
-    NON_FURNITURE_CATEGORIES: List[str] = [
-        "clothing", "shoes", "grocery", "food", "health", "beauty", "electronics",
-        "cell phones", "computers", "video games", "toys", "baby clothing", "auto & tires",
-        "automotive", "sports & outdoors", "lawn mowers", "movies", "books", "pharmacy"
-    ]
 
     # ============================================================
     #  Init — all config + shared state
@@ -78,19 +27,12 @@ class WalmartScraper:
 
     def __init__(self):
         self.curr_url             = os.getenv("CURR_URL", "https://www.walmart.com").rstrip("/")
-        self.sitemap_path         = os.getenv("SITEMAP_PATH", "sitemap_hi_ip.xml").strip()
         self.api_base_url         = os.getenv("API_BASE_URL", "").rstrip("/")
         self.sitemap_offset       = int(os.getenv("SITEMAP_OFFSET", "0"))
         self.max_sitemaps         = int(os.getenv("MAX_SITEMAPS", "0"))
         self.max_urls_per_sitemap = int(os.getenv("MAX_URLS_PER_SITEMAP", "0"))
         self.max_workers          = int(os.getenv("MAX_WORKERS", "4"))
         self.request_delay        = float(os.getenv("REQUEST_DELAY", "1.0"))
-        self.proxy                = (
-            os.getenv("PROXY")
-            or os.getenv("HTTPS_PROXY")
-            or os.getenv("HTTP_PROXY")
-            or ""
-        ).strip()
 
         self.output_dir   = "media/output/scrapping/walmart"
         self.failure_dir  = "media/output/scrapping/failure_csv"
@@ -122,8 +64,7 @@ class WalmartScraper:
         self.seen      = set()
         self.stats     = {
             "sitemaps_processed": 0,
-            "urls_evaluated":     0,
-            "furniture_urls":     0,
+            "urls_processed":     0,
             "products_fetched":   0,
             "errors":             0,
         }
@@ -133,16 +74,12 @@ class WalmartScraper:
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
+                "Chrome/120.0.0.0 Safari/537.36"
             ),
             "Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language":           "en-US,en;q=0.9",
-            "Accept-Encoding":           "gzip, deflate, br",
             "Connection":                "keep-alive",
             "Upgrade-Insecure-Requests": "1",
-            "Sec-Ch-Ua":                 '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-            "Sec-Ch-Ua-Mobile":          "?0",
-            "Sec-Ch-Ua-Platform":        '"Windows"',
             "Sec-Fetch-Dest":            "document",
             "Sec-Fetch-Mode":            "navigate",
             "Sec-Fetch-Site":            "none",
@@ -159,75 +96,11 @@ class WalmartScraper:
         sys.stderr.flush()
 
     # ============================================================
-    #  Furniture URL & Category Filters
-    # ============================================================
-
-    def is_furniture_url(self, url: str) -> bool:
-        """
-        Pre-filter: check if Walmart /ip/ URL slug matches furniture keywords or brands.
-        Avoids making HTTP requests for non-furniture URLs.
-        """
-        if not url or "/ip/" not in url:
-            return False
-        match = re.search(r'/ip/([^/]+)/', url)
-        if not match:
-            return False
-        slug = match.group(1).lower()
-
-        # Check token match (e.g. bed, sofa, dresser, desk)
-        tokens = set(re.split(r'[-_]', slug))
-        if tokens & self.FURNITURE_TOKENS:
-            return True
-
-        # Check multi-word phrase match (e.g. dining-table, tv-stand)
-        for phrase in self.FURNITURE_PHRASES:
-            if phrase in slug:
-                return True
-
-        # Check known furniture brand in slug
-        for brand in self.FURNITURE_BRANDS:
-            if brand in slug:
-                return True
-
-        return False
-
-    def is_furniture_category(self, category_path: str) -> bool:
-        """
-        Post-filter: verify the product category belongs to Furniture or Home/Mattress.
-        """
-        if not category_path:
-            # If category could not be parsed, trust the URL pre-filter
-            return True
-        cat_lower = category_path.lower()
-        if "furniture" in cat_lower or "mattress" in cat_lower or "bedroom" in cat_lower or "seating" in cat_lower:
-            return True
-        for non_f in self.NON_FURNITURE_CATEGORIES:
-            if non_f in cat_lower:
-                return False
-        return True
-
-    # ============================================================
     #  HTTP
     # ============================================================
 
-    @staticmethod
-    def is_bot_challenge(text: str) -> bool:
-        """Detect Walmart PerimeterX / bot challenge HTML pages."""
-        if not text:
-            return False
-        head = text[:4000]
-        return (
-            "Robot or human?" in head
-            or 'id="blockScript"' in head
-            or "blocked.walmart.com" in head
-            or "/px/captcha" in head
-        )
-
     def http_get(self, url: str, is_json: bool = False) -> Optional[str]:
-        """GET with up to 3 retries using curl_cffi TLS impersonation (fallback to requests)."""
-        impersonations = ["chrome124", "chrome120", "chrome110"]
-        proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
-
+        """GET with up to 3 retries. Switches headers for JSON vs HTML requests."""
         for attempt in range(3):
             try:
                 if is_json:
@@ -235,7 +108,7 @@ class WalmartScraper:
                         "User-Agent": (
                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/124.0.0.0 Safari/537.36"
+                            "Chrome/120.0.0.0 Safari/537.36"
                         ),
                         "Accept":           "application/json, text/javascript, */*; q=0.01",
                         "Accept-Language":  "en-US,en;q=0.9",
@@ -245,51 +118,24 @@ class WalmartScraper:
                         "Sec-Fetch-Mode":   "cors",
                         "Sec-Fetch-Site":   "same-origin",
                     }
+                    r = self.session.get(url, headers=headers, timeout=15, verify=True)
                 else:
-                    headers = dict(self.session.headers)
-
-                if HAS_CURL_CFFI:
-                    imp = impersonations[attempt % len(impersonations)]
-                    r = cc_requests.get(
-                        url,
-                        headers=headers,
-                        impersonate=imp,
-                        proxies=proxies,
-                        timeout=20,
-                        verify=True,
-                    )
-                else:
-                    r = self.session.get(
-                        url,
-                        headers=headers if is_json else None,
-                        proxies=proxies,
-                        timeout=20,
-                        verify=True,
-                    )
+                    r = self.session.get(url, timeout=15, verify=True)
 
                 if r.status_code == 200:
-                    if self.is_bot_challenge(r.text):
-                        self.log(
-                            f"Bot challenge ('Robot or human?') received for {url} "
-                            f"(attempt {attempt + 1}/3)",
-                            "WARNING",
-                        )
-                        time.sleep(3 * (attempt + 1))
-                        continue
                     self.log(f"Success: {url}", "DEBUG")
                     return r.text
 
                 self.log(f"Status {r.status_code} for {url}", "WARNING")
-                if r.status_code in (429, 403, 412):
-                    time.sleep(5 * (attempt + 1))
+                if r.status_code == 429:
+                    time.sleep(5)
 
+            except requests.exceptions.Timeout:
+                self.log(f"Timeout attempt {attempt + 1} for {url}", "WARNING")
+                time.sleep(2)
             except Exception as e:
-                if "Timeout" in type(e).__name__:
-                    self.log(f"Timeout attempt {attempt + 1} for {url}", "WARNING")
-                    time.sleep(2)
-                else:
-                    self.log(f"Attempt {attempt + 1} failed for {url}: {type(e).__name__}", "WARNING")
-                    time.sleep(1)
+                self.log(f"Attempt {attempt + 1} failed for {url}: {type(e).__name__}", "WARNING")
+                time.sleep(1)
 
         return None
 
@@ -299,22 +145,22 @@ class WalmartScraper:
 
     def load_xml(self, url: str) -> Optional[ET.Element]:
         """Fetch and parse an XML sitemap. Strips <script/> before parsing."""
-        data = self.http_get(url, is_json=False)
+        data = None
+        for attempt in range(3):
+            try:
+                data = self.http_get(url, is_json=False)
+                if data:
+                    break
+            except Exception as e:
+                self.log(f"Attempt {attempt + 1} for sitemap failed: {e}", "WARNING")
+                time.sleep(2)
 
         if not data:
             self.log(f"Failed to load XML from {url}", "ERROR")
             return None
 
-        stripped = data.lstrip()
-        if stripped.startswith("<!DOCTYPE html") or stripped.startswith("<html"):
-            self.log(
-                f"Expected XML from {url} but received HTML (likely bot block / geo block). "
-                f"Configure PROXY secret if running from a datacenter IP.",
-                "ERROR",
-            )
-            return None
-
         # Walmart injects <script/> into the sitemap index which breaks XML parsing
+        # Simply strip it out before parsing — same as ovr.py approach
         data = re.sub(r'<script[^>]*/>', '', data)
         data = re.sub(r'<script[^>]*>.*?</script>', '', data, flags=re.DOTALL)
         try:
@@ -337,15 +183,14 @@ class WalmartScraper:
             if elements:
                 sitemaps = [e.text.strip() for e in elements if e.text]
                 if sitemaps:
-                    self.log(f"Found {len(sitemaps)} child sitemaps in index", "INFO")
+                    self.log(f"Found {len(sitemaps)} child sitemaps", "INFO")
                     return sitemaps
 
-        # If index_url was already a direct sitemap rather than an index
-        self.log("No child sitemaps in index; treating as direct sitemap URL", "INFO")
-        return [index_url]
+        self.log("No child sitemaps found", "WARNING")
+        return []
 
     def get_product_urls(self, sitemap_url: str) -> List[str]:
-        """Parse a product sitemap and return ONLY Walmart furniture /ip/ URLs."""
+        """Parse a product sitemap and return only Walmart /ip/ URLs."""
         ns  = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
         xml = self.load_xml(sitemap_url)
         if not xml:
@@ -354,17 +199,9 @@ class WalmartScraper:
         for path in [".//ns:url/ns:loc", ".//url/loc", ".//loc"]:
             elements = xml.findall(path, ns) if "ns:" in path else xml.findall(path)
             if elements:
-                all_urls = [e.text.strip() for e in elements if e.text and "/ip/" in e.text]
-                self.stats["urls_evaluated"] += len(all_urls)
-                # Apply FURNITURE ONLY filter
-                furniture_urls = [u for u in all_urls if self.is_furniture_url(u)]
-                self.stats["furniture_urls"] += len(furniture_urls)
-                self.log(
-                    f"Sitemap: {len(all_urls)} total URLs -> {len(furniture_urls)} "
-                    f"furniture-matched URLs ({len(furniture_urls)/len(all_urls)*100:.1f}%)"
-                    if all_urls else f"No URLs found in {sitemap_url}"
-                )
-                return furniture_urls
+                urls = [e.text.strip() for e in elements if e.text and "/ip/" in e.text]
+                if urls:
+                    return urls
 
         self.log(f"No /ip/ product URLs found in: {sitemap_url}", "WARNING")
         return []
@@ -404,27 +241,14 @@ class WalmartScraper:
         return url
 
     # ============================================================
-    #  Product Extraction (JSON-LD + __NEXT_DATA__)
+    #  Product Extraction
     # ============================================================
 
     def extract_walmart_data(self, soup: BeautifulSoup, url: str) -> List[Dict]:
-        """
-        Parse JSON-LD and __NEXT_DATA__ blocks from a Walmart page.
-        Returns one dict per variant, filtered strictly to furniture.
-        """
+        """Parse JSON-LD blocks from a Walmart page. Returns one dict per variant."""
         product_id = self.extract_product_id(url)
         results: List[Dict] = []
-        detected_category = ""
 
-        # Extract Category Breadcrumbs if available
-        breadcrumb_elements = soup.select('nav[aria-label="breadcrumb"] li, ol[itemtype*="BreadcrumbList"] li')
-        if breadcrumb_elements:
-            crumbs = [b.get_text(strip=True) for b in breadcrumb_elements if b.get_text(strip=True)]
-            detected_category = " / ".join(crumbs)
-
-        # ------------------------------------------------------------
-        # 1. Primary: JSON-LD extraction
-        # ------------------------------------------------------------
         for script in soup.find_all("script", type="application/ld+json"):
             try:
                 raw = script.string
@@ -437,30 +261,13 @@ class WalmartScraper:
                 if not isinstance(data, dict):
                     continue
 
-                # Check breadcrumb in JSON-LD if present
-                if data.get("@type") == "BreadcrumbList" and "itemListElement" in data:
-                    crumbs = [item.get("name", "") for item in data.get("itemListElement", []) if isinstance(item, dict)]
-                    if crumbs:
-                        detected_category = " / ".join(crumbs)
-                    continue
-
-                # Skip non-product JSON-LD schemas (e.g., WebPage, Organization)
-                schema_type = data.get("@type")
-                is_product_schema = (
-                    schema_type in ("Product", "ProductGroup")
-                    or (isinstance(schema_type, list) and any(t in ("Product", "ProductGroup") for t in schema_type))
-                    or "hasVariant" in data
-                )
-                if not is_product_schema:
-                    continue
-
                 variants = data.get("hasVariant") or [data]
 
                 for variant in variants:
                     if not isinstance(variant, dict):
                         continue
 
-                    # Pick best matching offer
+                    # ---- Pick best matching offer ----
                     offers         = variant.get("offers", {})
                     selected_offer = {}
                     if isinstance(offers, list):
@@ -474,9 +281,11 @@ class WalmartScraper:
                     elif isinstance(offers, dict):
                         selected_offer = offers
 
+                    # ---- Image ----
                     images     = variant.get("image", "")
                     main_image = images[0] if isinstance(images, list) else images or ""
 
+                    # ---- Price ----
                     price = (
                         selected_offer.get("price", "")
                         or selected_offer.get("lowPrice", "")
@@ -484,22 +293,21 @@ class WalmartScraper:
                             if isinstance(data.get("offers"), dict) else "")
                     )
 
+                    # ---- Status ----
                     availability = selected_offer.get("availability", "") or variant.get("availability", "")
                     status       = "In Stock" if "InStock" in availability else "Out of Stock"
 
+                    # ---- Brand ----
                     brand_raw = variant.get("brand", {})
                     brand     = brand_raw.get("name", "") if isinstance(brand_raw, dict) else str(brand_raw)
-                    name      = variant.get("name", "") or data.get("name", "")
-                    if not name:
-                        continue
 
                     results.append({
                         "competitor_product_id": product_id or "",
-                        "comp_received_name":    name,
+                        "comp_received_name":    variant.get("name", ""),
                         "comp_received_sku":     variant.get("sku", ""),
                         "brand":                 brand,
                         "mpn":                   variant.get("model", "") or variant.get("mpn", ""),
-                        "category":              detected_category or "Furniture",
+                        "category":              "",
                         "category_url":          "",
                         "gtin":                  variant.get("gtin13", "") or variant.get("gtin", ""),
                         "variation_id":          variant.get("variationId", ""),
@@ -514,80 +322,13 @@ class WalmartScraper:
                     })
 
                 if results:
-                    break
+                    return results
 
             except (json.JSONDecodeError, AttributeError) as e:
                 self.log(f"JSON-LD parse error: {e}", "WARNING")
                 continue
 
-        # ------------------------------------------------------------
-        # 2. Fallback: __NEXT_DATA__ extraction (Modern Walmart Pages)
-        # ------------------------------------------------------------
-        if not results:
-            next_script = soup.find("script", id="__NEXT_DATA__")
-            if next_script and next_script.string:
-                try:
-                    next_json = json.loads(next_script.string)
-                    prod = (
-                        next_json.get("props", {})
-                        .get("pageProps", {})
-                        .get("initialData", {})
-                        .get("data", {})
-                        .get("product", {})
-                    )
-                    if prod:
-                        p_name = prod.get("name", "")
-                        p_brand = prod.get("brand", "")
-                        p_sku = prod.get("sku") or prod.get("usItemId") or ""
-                        p_model = prod.get("model") or ""
-                        p_upc = prod.get("upc") or prod.get("gtin13") or ""
-                        p_price = (prod.get("priceInfo") or {}).get("currentPrice", {}).get("price", "")
-                        p_status = "In Stock" if prod.get("availabilityStatus") == "IN_STOCK" else "Out of Stock"
-                        img_info = prod.get("imageInfo") or {}
-                        p_image = img_info.get("thumbnailUrl", "")
-                        if not p_image and isinstance(img_info.get("allImages"), list) and img_info["allImages"]:
-                            p_image = img_info["allImages"][0].get("url", "")
-
-                        cat_obj = prod.get("category") or {}
-                        cat_path_list = cat_obj.get("path", []) if isinstance(cat_obj, dict) else []
-                        if cat_path_list:
-                            p_cat = " / ".join(c.get("name", "") for c in cat_path_list if c.get("name"))
-                            last_cat_url = cat_path_list[-1].get("url", "")
-                            p_cat_url = f"{self.curr_url}{last_cat_url}" if last_cat_url.startswith("/") else last_cat_url
-                        else:
-                            p_cat = prod.get("categoryPath") or detected_category or "Furniture"
-                            p_cat_url = ""
-
-                        results.append({
-                            "competitor_product_id": product_id or str(prod.get("usItemId", "")),
-                            "comp_received_name":    p_name,
-                            "comp_received_sku":     str(p_sku) if p_sku else "",
-                            "brand":                 p_brand,
-                            "mpn":                   p_model,
-                            "category":              p_cat,
-                            "category_url":          p_cat_url,
-                            "gtin":                  p_upc,
-                            "variation_id":          "",
-                            "quantity":              0,
-                            "status":                p_status,
-                            "competitor_price":      p_price,
-                            "group_attr_1":          prod.get("shortDescription", ""),
-                            "group_attr_2":          "",
-                            "main_image":            self.normalize_image(p_image),
-                            "competitor_url":        url,
-                            "scraped_date":          self.scraped_date,
-                        })
-                except Exception as e:
-                    self.log(f"__NEXT_DATA__ parse error: {e}", "WARNING")
-
-        # ------------------------------------------------------------
-        # 3. Post-Filter: Verify category belongs to Furniture
-        # ------------------------------------------------------------
-        furniture_results = [
-            r for r in results
-            if self.is_furniture_category(r.get("category", ""))
-        ]
-        return furniture_results
+        return results
 
     # ============================================================
     #  CSV Write
@@ -660,7 +401,7 @@ class WalmartScraper:
 
         if not products:
             self.stats["errors"] += 1
-            self.log_failure(base_url, "No furniture data extracted or not in furniture category")
+            self.log_failure(base_url, "No product data found in JSON-LD")
             return
 
         for product in products:
@@ -678,6 +419,7 @@ class WalmartScraper:
                 self.stats["errors"] += 1
 
         time.sleep(self.request_delay)
+        self.stats["urls_processed"] += 1
 
     # ============================================================
     #  Run — main orchestrator
@@ -685,10 +427,9 @@ class WalmartScraper:
 
     def run(self):
         self.log("=" * 60)
-        self.log("Walmart Furniture Scraper (Always Furniture Only)")
+        self.log("Walmart Parallel Bulk Scraper")
         self.log(f"Timestamp:            {self.scraped_date}")
         self.log(f"Base URL:             {self.curr_url}")
-        self.log(f"Sitemap:              {self.sitemap_path}")
         self.log(f"Sitemap Offset:       {self.sitemap_offset}")
         self.log(f"Max Sitemaps:         {self.max_sitemaps or 'All'}")
         self.log(f"Max URLs per Sitemap: {self.max_urls_per_sitemap or 'All'}")
@@ -696,13 +437,38 @@ class WalmartScraper:
         self.log(f"Request Delay:        {self.request_delay}s")
         self.log("=" * 60)
 
-        # Resolve Sitemap URL (supports relative path or full URL)
-        if self.sitemap_path.startswith("http"):
-            sitemap_index_url = self.sitemap_path
-        else:
-            sitemap_index_url = f"{self.curr_url}/{self.sitemap_path.lstrip('/')}"
+        # Discover sitemap(s) from robots.txt first, fallback to sitemap_hi_ip.xml
+        all_sitemaps = []
+        robots_txt = self.http_get(f"{self.curr_url}/robots.txt", is_json=False)
+        if robots_txt:
+            candidates = []
+            for line in robots_txt.splitlines():
+                line = line.strip()
+                if line.lower().startswith("sitemap:"):
+                    tokens = line.split(":", 1)[1].strip().split()
+                    if tokens and tokens[0].startswith("http") and tokens[0] not in candidates:
+                        candidates.append(tokens[0])
+            # Prioritize product / item page sitemaps first
+            item_sitemaps = [u for u in candidates if any(k in u.lower() for k in ("_ip", "_product", "_itp", "_rp"))]
+            other_sitemaps = [u for u in candidates if u not in item_sitemaps]
+            ordered = item_sitemaps + other_sitemaps
+            if ordered:
+                self.log(f"Discovered {len(ordered)} sitemaps from robots.txt ({len(item_sitemaps)} product/item)", "INFO")
+                for idx_url in ordered:
+                    # Try loading; if it's a sitemap index with children, expand, else if it directly has /ip/ URLs use it as a sitemap
+                    xml_root = self.load_xml(idx_url)
+                    if xml_root is not None:
+                        children = self.get_child_sitemaps(idx_url)
+                        if children:
+                            all_sitemaps.extend(children)
+                        else:
+                            all_sitemaps.append(idx_url)
+                        if self.max_sitemaps > 0 and len(all_sitemaps) >= self.max_sitemaps:
+                            break
 
-        all_sitemaps = self.get_child_sitemaps(sitemap_index_url)
+        if not all_sitemaps:
+            sitemap_index_url = f"{self.curr_url}/sitemap_hi_ip.xml"
+            all_sitemaps = self.get_child_sitemaps(sitemap_index_url)
 
         if not all_sitemaps:
             self.log("No sitemaps found. Exiting.", "ERROR")
@@ -737,10 +503,10 @@ class WalmartScraper:
                 self.all_product_urls.extend(urls)  # collect for URL tracking
 
                 if self.max_urls_per_sitemap > 0:
-                    self.log(f"Limiting to {self.max_urls_per_sitemap} of {len(urls)} furniture URLs")
+                    self.log(f"Limiting to {self.max_urls_per_sitemap} of {len(urls)} URLs")
                     urls = urls[:self.max_urls_per_sitemap]
                 else:
-                    self.log(f"Processing all {len(urls)} furniture URLs")
+                    self.log(f"Found {len(urls)} product URLs")
 
                 with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
                     futures = [
@@ -757,14 +523,13 @@ class WalmartScraper:
                 gc.collect()
 
         self.log("=" * 60)
-        self.log("SCRAPING COMPLETE (FURNITURE ONLY)")
+        self.log("SCRAPING COMPLETE")
         self.log(f"  Sitemaps processed:  {self.stats['sitemaps_processed']}")
-        self.log(f"  Total URLs evaluated: {self.stats['urls_evaluated']}")
-        self.log(f"  Furniture URLs found: {self.stats['furniture_urls']}")
+        self.log(f"  URLs processed:      {self.stats['urls_processed']}")
         self.log(f"  Products saved:      {self.stats['products_fetched']}")
         self.log(f"  Errors:              {self.stats['errors']}")
-        if self.stats["furniture_urls"] > 0:
-            rate = self.stats["products_fetched"] / self.stats["furniture_urls"] * 100
+        if self.stats["urls_processed"] > 0:
+            rate = self.stats["products_fetched"] / self.stats["urls_processed"] * 100
             self.log(f"  Success rate:        {rate:.1f}%")
         self.log(f"  Output:              {output_path}")
         self.log("=" * 60)
@@ -788,6 +553,7 @@ if __name__ == "__main__":
             _url_f = f"url_list_chunk_{_walmart_scraper.sitemap_offset}.txt"
             with open(_url_f, "w", encoding="utf-8") as _uf:
                 _uf.write("\n".join(_walmart_scraper.all_product_urls))
-            _walmart_scraper.log(f"[URL-LIST] Saved {len(_walmart_scraper.all_product_urls)} furniture URLs to {_url_f}")
+            _walmart_scraper.log(f"[URL-LIST] Saved {len(_walmart_scraper.all_product_urls)} URLs to {_url_f}")
         except Exception as _exc:
             import sys as _sys; _sys.stderr.write(f"[URL-LIST] Warning: {_exc}\n")
+
