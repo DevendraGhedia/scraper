@@ -437,8 +437,38 @@ class WalmartScraper:
         self.log(f"Request Delay:        {self.request_delay}s")
         self.log("=" * 60)
 
-        sitemap_index_url = f"{self.curr_url}/sitemap_hi_ip.xml"
-        all_sitemaps      = self.get_child_sitemaps(sitemap_index_url)
+        # Discover sitemap(s) from robots.txt first, fallback to sitemap_hi_ip.xml
+        all_sitemaps = []
+        robots_txt = self.http_get(f"{self.curr_url}/robots.txt", is_json=False)
+        if robots_txt:
+            candidates = []
+            for line in robots_txt.splitlines():
+                line = line.strip()
+                if line.lower().startswith("sitemap:"):
+                    tokens = line.split(":", 1)[1].strip().split()
+                    if tokens and tokens[0].startswith("http") and tokens[0] not in candidates:
+                        candidates.append(tokens[0])
+            # Prioritize product / item page sitemaps first
+            item_sitemaps = [u for u in candidates if any(k in u.lower() for k in ("_ip", "_product", "_itp", "_rp"))]
+            other_sitemaps = [u for u in candidates if u not in item_sitemaps]
+            ordered = item_sitemaps + other_sitemaps
+            if ordered:
+                self.log(f"Discovered {len(ordered)} sitemaps from robots.txt ({len(item_sitemaps)} product/item)", "INFO")
+                for idx_url in ordered:
+                    # Try loading; if it's a sitemap index with children, expand, else if it directly has /ip/ URLs use it as a sitemap
+                    xml_root = self.load_xml(idx_url)
+                    if xml_root is not None:
+                        children = self.get_child_sitemaps(idx_url)
+                        if children:
+                            all_sitemaps.extend(children)
+                        else:
+                            all_sitemaps.append(idx_url)
+                        if self.max_sitemaps > 0 and len(all_sitemaps) >= self.max_sitemaps:
+                            break
+
+        if not all_sitemaps:
+            sitemap_index_url = f"{self.curr_url}/sitemap_hi_ip.xml"
+            all_sitemaps = self.get_child_sitemaps(sitemap_index_url)
 
         if not all_sitemaps:
             self.log("No sitemaps found. Exiting.", "ERROR")
