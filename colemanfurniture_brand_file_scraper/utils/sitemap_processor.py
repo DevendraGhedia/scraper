@@ -70,9 +70,11 @@ class SitemapProcessor:
             for line in response.text.split('\n'):
                 line = line.strip()
                 if line.lower().startswith('sitemap:'):
-                    sitemap_url = line.split(':', 1)[1].strip()
-                    logger.info(f"Found sitemap in robots.txt: {sitemap_url}")
-                    return sitemap_url
+                    tokens = line.split(':', 1)[1].strip().split()
+                    if tokens and tokens[0].startswith('http'):
+                        sitemap_url = tokens[0]
+                        logger.info(f"Found sitemap in robots.txt: {sitemap_url}")
+                        return sitemap_url
         except Exception as e:
             logger.warning(f"Failed to get robots.txt with proxy: {e}")
             if use_proxy and proxy:
@@ -82,9 +84,11 @@ class SitemapProcessor:
                     for line in response.text.split('\n'):
                         line = line.strip()
                         if line.lower().startswith('sitemap:'):
-                            sitemap_url = line.split(':', 1)[1].strip()
-                            logger.info(f"Found sitemap in robots.txt (no proxy): {sitemap_url}")
-                            return sitemap_url
+                            tokens = line.split(':', 1)[1].strip().split()
+                            if tokens and tokens[0].startswith('http'):
+                                sitemap_url = tokens[0]
+                                logger.info(f"Found sitemap in robots.txt (no proxy): {sitemap_url}")
+                                return sitemap_url
                 except Exception as e2:
                     logger.warning(f"Failed to get robots.txt without proxy: {e2}")
         
