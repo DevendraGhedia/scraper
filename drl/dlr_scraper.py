@@ -47,7 +47,8 @@ try:
         get_competitor_from_url,
     )
     HAS_DB_QUEUE = True
-except Exception:
+except Exception as _dbq_err:
+    print(f"Warning: db_queue unavailable ({_dbq_err})")
     HAS_DB_QUEUE = False
     def get_competitor_name_from_url(url: str = "", default: str = None) -> str:
         target = (url or "").lower()
@@ -1230,20 +1231,28 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
 
         if HAS_DB_QUEUE:
             try:
-                comp = get_competitor_name_from_url(product_url, default=COMPETITOR_NAME)
-                save_scraped_product(comp, None, {
+                comp, cid = get_competitor_from_url(product_url, default_name=COMPETITOR_NAME)
+                save_scraped_product(comp, cid, {
                     "url": product_url,
                     "product_id": product_info.get("product_id"),
+                    "variant_id": product_info.get("variation_id"),
                     "name": product_info.get("name"),
                     "sku": product_info.get("sku"),
+                    "mpn": product_info.get("mpn"),
                     "brand": product_info.get("brand"),
                     "category": product_info.get("category"),
+                    "category_url": product_info.get("category_url"),
                     "price": product_info.get("price"),
-                    "image": product_info.get("main_image"),
-                    "status": product_info.get("status")
+                    "image": normalize_image_url(product_info.get("main_image")),
+                    "quantity": product_info.get("quantity"),
+                    "group_attr_1": product_info.get("group_attr_1"),
+                    "group_attr_2": product_info.get("group_attr_2"),
+                    "status": product_info.get("status"),
+                    "additional_data": product_info.get("additional_data"),
+                    "date_scraped": SCRAPED_DATE,
                 })
             except Exception as _dbe:
-                log(f"DB save warning: {_dbe}", "DEBUG")
+                log(f"DB save warning: {_dbe}", "WARNING")
         
         log(f"Fetched product {product_info['product_id']}: {product_info['name'][:50]}...", "INFO")
         
