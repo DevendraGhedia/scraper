@@ -203,6 +203,12 @@ jobs:
             exit 1
           fi
 
+          MAX_LIMIT="${{ github.event.inputs.max_total_urls || '0' }}"
+          if [ -n "$MAX_LIMIT" ] && [ "$MAX_LIMIT" -gt 0 ] 2>/dev/null; then
+            head -n $((MAX_LIMIT + 1)) "$REMAINING_FILE" > "${REMAINING_FILE}.tmp" && mv "${REMAINING_FILE}.tmp" "$REMAINING_FILE"
+            echo "Applied max_total_urls=$MAX_LIMIT cap to $REMAINING_FILE"
+          fi
+
           TOTAL_URLS=$(tail -n +2 "$REMAINING_FILE" | grep -v '^$' | wc -l)
           echo "Total URLs to process: $TOTAL_URLS"
 
