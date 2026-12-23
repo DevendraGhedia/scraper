@@ -249,6 +249,11 @@ jobs:
           
           # Step 2: Remove duplicates + sort (UNIQUE ONLY)
           sort -u "$TEMP_URLS" > "unique_urls.txt"
+          MAX_LIMIT="${{ github.event.inputs.max_total_urls || '0' }}"
+          if [ -n "$MAX_LIMIT" ] && [ "$MAX_LIMIT" -gt 0 ] 2>/dev/null; then
+            head -n "$MAX_LIMIT" "unique_urls.txt" > "unique_urls_cap.txt" && mv "unique_urls_cap.txt" "unique_urls.txt"
+            echo "Applied max_total_urls=$MAX_LIMIT cap to unique_urls.txt"
+          fi
           UNIQUE_COUNT=$(wc -l < "unique_urls.txt")
           DUPLICATES=$((RAW_TOTAL - UNIQUE_COUNT))
           
