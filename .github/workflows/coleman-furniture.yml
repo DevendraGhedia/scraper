@@ -69,6 +69,21 @@ on:
         default: ""
         type: string
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
+      max_total_urls:
+        description: "Max total URLs to scrape (0 = unlimited)"
+        required: false
+        default: "0"
+        type: string
+      urls_per_runner:
+        description: "Max URLs per parallel runner chunk"
+        required: false
+        default: "350"
+        type: string
 permissions:
   actions: write
   contents: read
@@ -167,6 +182,8 @@ jobs:
 
             python colemanfurniture_brand_file_scraper/scripts/fetch_input_urls.py \
               --source-type "${{ env.SOURCE_TYPE }}" \
+              --website-url "${{ env.WEBSITE_URL }}" \
+              --max-urls "${{ github.event.inputs.max_total_urls || '0' }}" \
               --ftp-host "${{ env.FTP_HOST }}" \
               --ftp-port "${{ env.FTP_PORT }}" \
               --ftp-user "${{ env.FTP_USER }}" \
@@ -186,6 +203,12 @@ jobs:
           if [ ! -f "$REMAINING_FILE" ]; then
             echo "Error: Remaining file $REMAINING_FILE was not generated"
             exit 1
+          fi
+
+          MAX_LIMIT="${{ github.event.inputs.max_total_urls || '0' }}"
+          if [ -n "$MAX_LIMIT" ] && [ "$MAX_LIMIT" -gt 0 ] 2>/dev/null; then
+            head -n $((MAX_LIMIT + 1)) "$REMAINING_FILE" > "${REMAINING_FILE}.tmp" && mv "${REMAINING_FILE}.tmp" "$REMAINING_FILE"
+            echo "Applied max_total_urls=$MAX_LIMIT cap to $REMAINING_FILE"
           fi
 
           TOTAL_URLS=$(tail -n +2 "$REMAINING_FILE" | grep -v '^$' | wc -l)
