@@ -392,13 +392,20 @@ def save_scraped_products_batch(competitor_name, competitor_id, products_list):
             for i in range(0, len(unique_hashes), 500):
                 h_chunk = unique_hashes[i:i + 500]
                 ph = ",".join(["%s"] * len(h_chunk))
-                cur.execute(f"SELECT id FROM competitor_urls WHERE url_hash IN ({ph})", tuple(h_chunk))
-                url_ids = [r[0] for r in cur.fetchall()]
-                if url_ids:
-                    id_ph = ",".join(["%s"] * len(url_ids))
+                cur.execute(f"SELECT id, url_hash FROM competitor_scraped_products WHERE url_hash IN ({ph})", tuple(h_chunk))
+                csp_by_hash = {r[1]: r[0] for r in cur.fetchall()}
+                cur.execute(f"SELECT id, url_hash FROM competitor_urls WHERE url_hash IN ({ph})", tuple(h_chunk))
+                url_rows = cur.fetchall()
+                for cu_id, uh in url_rows:
+                    csp_id = csp_by_hash.get(uh)
                     cur.execute(
-                        f"UPDATE cm_pr_product_links SET cm_match_status = 'scraped_ready_for_cm', updated_at = CURRENT_TIMESTAMP WHERE competitor_url_id IN ({id_ph})",
-                        tuple(url_ids),
+                        "UPDATE cm_pr_product_links SET cm_match_status = 'scraped_ready_for_cm', competitor_url_id = NULL, url_hash = COALESCE(url_hash, %s), scraped_product_id = COALESCE(%s, scraped_product_id), updated_at = CURRENT_TIMESTAMP WHERE competitor_url_id = %s OR url_hash = %s",
+                        (uh, csp_id, cu_id, uh),
+                    )
+                for uh, csp_id in csp_by_hash.items():
+                    cur.execute(
+                        "UPDATE cm_pr_product_links SET cm_match_status = 'scraped_ready_for_cm', scraped_product_id = COALESCE(%s, scraped_product_id), updated_at = CURRENT_TIMESTAMP WHERE url_hash = %s AND cm_match_status != 'scraped_ready_for_cm'",
+                        (csp_id, uh),
                     )
                 cur.execute(f"DELETE FROM competitor_urls WHERE url_hash IN ({ph})", tuple(h_chunk))
 
