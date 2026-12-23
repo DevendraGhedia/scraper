@@ -30,6 +30,35 @@ on:
         required: false
         default: ""
         type: string
+      scrape_mode:
+        description: "Scrape Mode: remaining or full"
+        required: false
+        default: "remaining"
+        type: string
+      max_total_urls:
+        description: "Max total products to scrape (0 = unlimited)"
+        required: false
+        default: "0"
+        type: string
+      urls_per_runner:
+        description: "Max URLs per parallel runner"
+        required: false
+        default: "350"
+        type: string
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
+
+env:
+  SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
+  BATCH_ID: ${{ github.event.inputs.batch_id || '' }}
+  MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
+  MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
+  MYSQL_USER: ${{ secrets.MYSQL_USER }}
+  MYSQL_PASS: ${{ secrets.MYSQL_PASS }}
+  MYSQL_DB: ${{ secrets.MYSQL_DB }}
 
 jobs:
   plan:
@@ -49,8 +78,11 @@ jobs:
             exit 0
           fi
 
+          MAX_TOTAL="${{ github.event.inputs.max_total_urls || '0' }}"
           INPUT="${{ github.event.inputs.sitemaps }}"
-          if [ "$INPUT" = "all" ] || [ -z "$INPUT" ]; then
+          if [ -n "$MAX_TOTAL" ] && [ "$MAX_TOTAL" -gt 0 ] 2>/dev/null; then
+            INDICES="0"
+          elif [ "$INPUT" = "all" ] || [ -z "$INPUT" ]; then
             INDICES="0,1,2,3,4,5,6"
           else
             INDICES="$INPUT"
@@ -91,7 +123,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install curl_cffi beautifulsoup4 lxml requests
+          pip install curl_cffi beautifulsoup4 lxml requests pymysql
 
       - name: Scrape Ashley Products
         env:
@@ -116,11 +148,17 @@ jobs:
               --delay "$REQUEST_DELAY" \
               --output "output/ashley_direct_chunk_${{ matrix.sitemap_index }}.csv"
           else
-            echo "Running Sitemap ${{ matrix.sitemap_index }} scrape with variants flag: $VARIANTS_FLAG"
+            MAX_TOTAL="${{ github.event.inputs.max_total_urls || '0' }}"
+            MAX_PER_SM="${{ github.event.inputs.max_products_per_sitemap || '0' }}"
+            if [ -n "$MAX_TOTAL" ] && [ "$MAX_TOTAL" -gt 0 ] 2>/dev/null; then
+              MAX_PER_SM="$MAX_TOTAL"
+            fi
+            echo "Running Sitemap ${{ matrix.sitemap_index }} scrape with variants flag: $VARIANTS_FLAG (max_products=$MAX_TOTAL)"
             python ashley/ashley_scraper.py \
               --sitemaps "${{ matrix.sitemap_index }}" \
               $VARIANTS_FLAG \
-              --max-urls-per-sitemap "${{ github.event.inputs.max_products_per_sitemap }}" \
+              --max-urls-per-sitemap "$MAX_PER_SM" \
+              --max-products "$MAX_TOTAL" \
               --workers "$MAX_WORKERS" \
               --delay "$REQUEST_DELAY" \
               --output "output/ashley_direct_chunk_${{ matrix.sitemap_index }}.csv"
