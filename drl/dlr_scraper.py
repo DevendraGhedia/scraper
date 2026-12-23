@@ -42,6 +42,7 @@ try:
     from db_queue import (
         filter_pending_urls,
         save_scraped_product,
+        mark_url_failed,
         get_competitor_name_from_url,
         get_competitor_from_url,
     )
@@ -96,7 +97,8 @@ MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.0"))
 PROXY_ENV = os.getenv("PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("SITEMAP_PROXY") or ""
 FLARESOLVERR_URL = os.getenv("FLARESOLVERR_URL", "").rstrip("/")
-FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "120"))
+FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "35"))
+FLARESOLVERR_COOLDOWN = int(os.getenv("FLARESOLVERR_COOLDOWN", "60"))
 
 # FTP Configuration for periodic data streaming
 FTP_HOST = os.getenv("FTP_HOST", "").strip()
@@ -261,6 +263,7 @@ class BypassSession:
     def __init__(self):
         self.proxy = PROXY_ENV
         self.flaresolverr_lock = threading.Lock()
+        self.flaresolverr_cooldown_until = 0.0
         self.flaresolverr_session_id = None
         self.clearance_cookies = {}
         self.proxy_manager = None
@@ -275,7 +278,7 @@ class BypassSession:
             try:
                 self.scraper = cloudscraper.create_scraper(
                     browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False},
-                    delay=10
+                    delay=1
                 )
             except Exception as e:
                 log(f"Failed to initialize cloudscraper: {e}", "WARNING")
@@ -336,6 +339,7 @@ class BypassSession:
                 "please wait..." in sample)
 
     def _init_flaresolverr_session(self):
+        """Create one persistent FlareSolverr session with a short connection timeout."""
         if not FLARESOLVERR_URL:
             return
         endpoint = f"{FLARESOLVERR_URL}/v1" if not FLARESOLVERR_URL.endswith("/v1") else FLARESOLVERR_URL
@@ -343,21 +347,30 @@ class BypassSession:
             payload = {"cmd": "sessions.create"}
             if self.proxy:
                 payload["proxy"] = {"url": self.proxy}
-            res = requests.post(endpoint, json=payload, timeout=20)
+            res = requests.post(endpoint, json=payload, timeout=(5, 8))
             if res.status_code == 200:
                 data = res.json()
                 if data.get("status") == "ok":
                     self.flaresolverr_session_id = data.get("session")
                     log(f"Created FlareSolverr session: {self.flaresolverr_session_id}", "DEBUG")
+                else:
+                    log(f"FlareSolverr session creation failed: {data.get('message', 'unknown response')}", "WARNING")
         except Exception as e:
-            log(f"Could not create persistent FlareSolverr session: {e}", "DEBUG")
+            log(f"Could not create persistent FlareSolverr session: {type(e).__name__}: {e}", "WARNING")
 
-    def _fetch_flaresolverr(self, url: str, timeout: int = 120) -> Optional[str]:
+    def _fetch_flaresolverr(self, url: str, timeout: int = 35) -> Optional[str]:
+        """Try FlareSolverr once; apply a cooldown after failure to avoid serial long waits."""
         if not FLARESOLVERR_URL:
             return None
 
         with self.flaresolverr_lock:
-            # Check if clearance cookies were refreshed by another thread while waiting for lock
+            now = time.monotonic()
+            if now < self.flaresolverr_cooldown_until:
+                remaining = int(self.flaresolverr_cooldown_until - now)
+                log(f"Skipping FlareSolverr for {url}; failure cooldown has {remaining}s remaining", "DEBUG")
+                return None
+
+            # Another worker may have obtained clearance while this worker waited.
             if self.clearance_cookies.get("cf_clearance") and HAS_CURL_CFFI:
                 try:
                     resp = cc_requests.get(
@@ -366,74 +379,99 @@ class BypassSession:
                         cookies=self.clearance_cookies,
                         impersonate="chrome124",
                         proxies=self._get_proxies_dict(),
-                        timeout=20,
-                        verify=False
+                        timeout=min(timeout, 12),
+                        verify=False,
+                        allow_redirects=True
                     )
                     if resp.status_code == 200 and not self._is_challenge(resp.text):
+                        log(f"Reused FlareSolverr clearance for {url}", "DEBUG")
                         return resp.text
-                except Exception:
-                    pass
+                except Exception as e:
+                    log(f"Clearance-cookie retry failed for {url}: {type(e).__name__}", "DEBUG")
 
             endpoint = f"{FLARESOLVERR_URL}/v1" if not FLARESOLVERR_URL.endswith("/v1") else FLARESOLVERR_URL
+            started = time.monotonic()
+            bounded_timeout = max(10, min(int(timeout), 45))
 
-            # Ensure session exists
-            if not self.flaresolverr_session_id:
-                self._init_flaresolverr_session()
+            try:
+                if not self.flaresolverr_session_id:
+                    self._init_flaresolverr_session()
 
-            for attempt in range(2):
-                try:
-                    log(f"Requesting {url} via FlareSolverr (timeout={timeout}s, attempt={attempt+1})...", "DEBUG")
-                    payload = {
-                        "cmd": "request.get",
-                        "url": url,
-                        "maxTimeout": timeout * 1000,
-                    }
-                    if self.flaresolverr_session_id:
-                        payload["session"] = self.flaresolverr_session_id
-                    if self.proxy:
-                        payload["proxy"] = {"url": self.proxy}
+                payload = {
+                    "cmd": "request.get",
+                    "url": url,
+                    "maxTimeout": bounded_timeout * 1000,
+                }
+                if self.flaresolverr_session_id:
+                    payload["session"] = self.flaresolverr_session_id
+                if self.proxy:
+                    payload["proxy"] = {"url": self.proxy}
 
-                    res = requests.post(endpoint, json=payload, timeout=timeout + 20)
-                    if res.status_code == 200:
-                        data = res.json()
-                        if data.get("status") == "ok":
-                            solution = data.get("solution", {})
-                            resp_text = solution.get("response", "")
+                log(f"FlareSolverr request started for {url} (maxTimeout={bounded_timeout}s)", "DEBUG")
+                res = requests.post(
+                    endpoint,
+                    json=payload,
+                    timeout=(8, bounded_timeout + 8)
+                )
 
-                            # Save cookies and userAgent for direct fast requests
-                            cookies = solution.get("cookies", [])
-                            for cookie in cookies:
-                                c_name = cookie.get("name")
-                                c_val = cookie.get("value")
-                                if c_name and c_val:
-                                    self.clearance_cookies[c_name] = c_val
-                                    self.session.cookies.set(c_name, c_val, domain=cookie.get("domain", ""))
+                if res.status_code == 200:
+                    data = res.json()
+                    if data.get("status") == "ok":
+                        solution = data.get("solution", {})
+                        response_text = solution.get("response", "") or ""
 
-                            user_agent = solution.get("userAgent")
-                            if user_agent:
-                                self.browser_headers["User-Agent"] = user_agent
-                                self.session.headers["User-Agent"] = user_agent
+                        for cookie in solution.get("cookies", []):
+                            name = cookie.get("name")
+                            value = cookie.get("value")
+                            if name and value:
+                                self.clearance_cookies[name] = value
+                                domain = cookie.get("domain") or urlparse(url).hostname
+                                try:
+                                    self.session.cookies.set(name, value, domain=domain)
+                                except Exception:
+                                    pass
 
-                            if solution.get("status") == 200 and not self._is_challenge(resp_text):
-                                log(f"Success fetching {url} via FlareSolverr", "DEBUG")
-                                return resp_text
-                            else:
-                                log(f"FlareSolverr returned status {solution.get('status')} or challenge page", "WARNING")
-                        else:
-                            log(f"FlareSolverr message: {data.get('message')}", "WARNING")
-                            self.flaresolverr_session_id = None
-                except Exception as e:
-                    log(f"FlareSolverr attempt {attempt+1} error for {url}: {e}", "WARNING")
-                    self.flaresolverr_session_id = None
+                        user_agent = solution.get("userAgent")
+                        if user_agent:
+                            self.browser_headers["User-Agent"] = user_agent
+                            self.session.headers["User-Agent"] = user_agent
 
-                time.sleep(3)
+                        if solution.get("status") == 200 and response_text and not self._is_challenge(response_text):
+                            self.flaresolverr_cooldown_until = 0.0
+                            log(
+                                f"FlareSolverr succeeded for {url} in {time.monotonic() - started:.1f}s "
+                                f"(response={len(response_text):,} chars)",
+                                "INFO"
+                            )
+                            return response_text
 
+                        log(
+                            f"FlareSolverr returned HTTP {solution.get('status')} or a challenge page for {url}",
+                            "WARNING"
+                        )
+                    else:
+                        log(f"FlareSolverr API error for {url}: {data.get('message', 'unknown error')}", "WARNING")
+                else:
+                    log(f"FlareSolverr HTTP {res.status_code} for {url}", "WARNING")
+
+            except Exception as e:
+                log(f"FlareSolverr failed for {url} after {time.monotonic() - started:.1f}s: {type(e).__name__}: {e}", "WARNING")
+                self.flaresolverr_session_id = None
+
+            self.flaresolverr_cooldown_until = time.monotonic() + max(10, FLARESOLVERR_COOLDOWN)
+            log(
+                f"FlareSolverr cooldown enabled for {max(10, FLARESOLVERR_COOLDOWN)}s; "
+                f"URL will continue through the remaining bounded fallbacks",
+                "WARNING"
+            )
             return None
 
-    def fetch(self, url: str, is_json: bool = False, max_retries: int = 3, timeout: int = 25) -> Optional[str]:
-        if not url or not isinstance(url, str) or not url.startswith("http"):
+    def fetch(self, url: str, is_json: bool = False, max_retries: int = 1, timeout: int = 15) -> Optional[str]:
+        """Fetch a URL with bounded, timed fallback attempts (no repeated solver loops)."""
+        if not url or not isinstance(url, str) or not url.startswith(("http://", "https://")):
             return None
 
+        started = time.monotonic()
         proxies = self._get_proxies_dict()
         headers = dict(self.browser_headers)
         if is_json:
@@ -446,97 +484,92 @@ class BypassSession:
                 "Sec-Fetch-Site": "same-origin",
             })
 
-        # Fast Strategy 1: If we have clearance cookies from FlareSolverr, try direct requests.Session first
+        def successful(response, method: str) -> Optional[str]:
+            if response is not None and response.status_code == 200 and response.text and not self._is_challenge(response.text):
+                log(
+                    f"Fetch succeeded via {method}: {url} "
+                    f"(HTTP 200, {len(response.text):,} chars, {time.monotonic() - started:.1f}s total)",
+                    "INFO"
+                )
+                return response.text
+            if response is not None:
+                log(
+                    f"{method} did not return usable content for {url}: "
+                    f"HTTP {response.status_code}, challenge={self._is_challenge(response.text)}",
+                    "DEBUG"
+                )
+            return None
+
+        # 1. Reuse a previously obtained Cloudflare clearance cookie.
         if self.clearance_cookies.get("cf_clearance"):
             try:
-                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=15, verify=False)
-                if resp.status_code == 200 and not self._is_challenge(resp.text):
-                    log(f"Fast direct session request succeeded for {url} using cf_clearance", "DEBUG")
-                    return resp.text
+                response = self.session.get(
+                    url, headers=headers, proxies=proxies,
+                    timeout=min(timeout, 12), verify=False
+                )
+                content = successful(response, "requests session + cf_clearance")
+                if content:
+                    return content
             except Exception as e:
-                log(f"Direct session request error with cf_clearance: {e}", "DEBUG")
+                log(f"Clearance session failed for {url}: {type(e).__name__}: {e}", "DEBUG")
 
-        # Fast Strategy 2: Direct curl_cffi with Chrome TLS impersonation
+        # 2. One direct browser-TLS request. Do not loop through multiple fingerprints.
         if HAS_CURL_CFFI:
-            for imp in ["chrome124", "chrome120"]:
-                try:
-                    resp = cc_requests.get(
-                        url,
-                        headers=headers,
-                        cookies=self.clearance_cookies,
-                        impersonate=imp,
-                        proxies=proxies,
-                        timeout=timeout,
-                        verify=False,
-                        allow_redirects=True
-                    )
-                    if resp.status_code == 200 and not self._is_challenge(resp.text):
-                        log(f"Fast direct curl_cffi ({imp}) request succeeded for {url}", "DEBUG")
-                        return resp.text
-                    elif resp.status_code in [403, 503] or self._is_challenge(resp.text):
-                        log(f"curl_cffi ({imp}) challenged/blocked on {url}", "DEBUG")
-                        break
-                except Exception as e:
-                    log(f"curl_cffi ({imp}) error for {url}: {e}", "DEBUG")
+            try:
+                response = cc_requests.get(
+                    url,
+                    headers=headers,
+                    cookies=self.clearance_cookies,
+                    impersonate="chrome124",
+                    proxies=proxies,
+                    timeout=timeout,
+                    verify=False,
+                    allow_redirects=True
+                )
+                content = successful(response, "curl_cffi chrome124")
+                if content:
+                    return content
+            except Exception as e:
+                log(f"curl_cffi failed for {url}: {type(e).__name__}: {e}", "WARNING")
 
-        # Fallback Strategy: If FlareSolverr is configured and direct request was blocked or failed
+        # 3. One bounded FlareSolverr attempt. Failures trigger a shared cooldown.
         if FLARESOLVERR_URL:
-            fs_timeout = max(timeout, FLARESOLVERR_TIMEOUT)
-            content = self._fetch_flaresolverr(url, timeout=fs_timeout)
+            content = self._fetch_flaresolverr(url, timeout=min(FLARESOLVERR_TIMEOUT, 45))
             if content:
+                log(f"Fetch completed via FlareSolverr in {time.monotonic() - started:.1f}s total: {url}", "INFO")
                 return content
 
-        for attempt in range(max_retries):
-            proxies = self._get_proxies_dict()
-
-            # Strategy 1: curl_cffi with browser impersonation
-            if HAS_CURL_CFFI:
-                for imp in ["chrome124", "chrome120", "chrome110"]:
-                    try:
-                        resp = cc_requests.get(
-                            url,
-                            headers=headers,
-                            impersonate=imp,
-                            proxies=proxies,
-                            timeout=timeout,
-                            verify=False
-                        )
-                        if resp.status_code == 200 and not self._is_challenge(resp.text):
-                            log(f"Success fetching {url} via curl_cffi ({imp})", "DEBUG")
-                            return resp.text
-                        elif resp.status_code in [403, 429, 503] or self._is_challenge(resp.text):
-                            log(f"curl_cffi ({imp}) blocked (status {resp.status_code}) on {url}", "DEBUG")
-                    except Exception as e:
-                        log(f"curl_cffi ({imp}) error for {url}: {type(e).__name__}", "DEBUG")
-
-            # Strategy 2: cloudscraper
-            if self.scraper:
-                try:
-                    resp = self.scraper.get(url, headers=headers, proxies=proxies, timeout=timeout)
-                    if resp.status_code == 200 and not self._is_challenge(resp.text):
-                        log(f"Success fetching {url} via cloudscraper", "DEBUG")
-                        return resp.text
-                    elif resp.status_code in [403, 429, 503] or self._is_challenge(resp.text):
-                        log(f"cloudscraper blocked (status {resp.status_code}) for {url}", "DEBUG")
-                except Exception as e:
-                    log(f"cloudscraper error for {url}: {type(e).__name__}", "DEBUG")
-
-            # Strategy 3: Standard requests with browser headers & proxy
+        # 4. Cloudscraper fallback, with its internal challenge delay reduced at initialization.
+        if self.scraper:
             try:
-                resp = self.session.get(url, headers=headers, proxies=proxies, timeout=timeout, verify=False)
-                if resp.status_code == 200 and not self._is_challenge(resp.text):
-                    log(f"Success fetching {url} via requests", "DEBUG")
-                    return resp.text
-                elif resp.status_code in [403, 429, 503] or self._is_challenge(resp.text):
-                    log(f"requests status {resp.status_code} for {url}", "WARNING")
-                    self._rotate_proxy()
+                response = self.scraper.get(
+                    url, headers=headers, proxies=proxies,
+                    timeout=timeout
+                )
+                content = successful(response, "cloudscraper")
+                if content:
+                    return content
             except Exception as e:
-                log(f"requests error for {url}: {type(e).__name__}", "WARNING")
+                log(f"cloudscraper failed for {url}: {type(e).__name__}: {e}", "WARNING")
+
+        # 5. Standard requests fallback.
+        try:
+            response = self.session.get(
+                url, headers=headers, proxies=proxies,
+                timeout=timeout, verify=False, allow_redirects=True
+            )
+            content = successful(response, "requests")
+            if content:
+                return content
+            if response is not None and response.status_code in (403, 429, 503):
                 self._rotate_proxy()
+        except Exception as e:
+            log(f"Standard requests failed for {url}: {type(e).__name__}: {e}", "WARNING")
+            self._rotate_proxy()
 
-            time.sleep(1.5 * (attempt + 1))
-
+        log(f"All fetch methods failed for {url} after {time.monotonic() - started:.1f}s", "WARNING")
         return None
+
 
 bypass_session = BypassSession()
 
@@ -691,7 +724,7 @@ def extract_additional_product_info(html_text):
 def fetch_json(url: str) -> Optional[dict]:
     """Fetch product page HTML using bypass engine and extract dataLayer + additional product info"""
     try:
-        html_content = bypass_session.fetch(url, is_json=False, timeout=25)
+        html_content = bypass_session.fetch(url, is_json=False, max_retries=1, timeout=15)
         if not html_content:
             log(f"No HTML content fetched for product {url}", "WARNING")
             return None
@@ -1138,6 +1171,8 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
     if not data:
         stats['errors'] += 1
         log(f"No data found for product {product_url}", "ERROR")
+        if HAS_DB_QUEUE:
+            mark_url_failed(product_url, "No HTML/data fetched")
         return
     
     # Extract data from response
@@ -1160,6 +1195,8 @@ def process_product_data(product_url: str, writer, seen: set, stats: dict):
     if not product_id:
         stats['errors'] += 1
         log(f"Invalid data for product {product_url}", "ERROR")
+        if HAS_DB_QUEUE:
+            mark_url_failed(product_url, "Missing product_id in parsed response")
         return
     
     try:
