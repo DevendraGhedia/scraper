@@ -31,6 +31,21 @@ on:
         description: "Delay between requests (seconds)"
         default: "1.0"
 
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        default: ""
+        type: string
+      max_total_urls:
+        description: "Max total URLs to scrape (0 = unlimited)"
+        required: false
+        default: "0"
+        type: string
+      urls_per_runner:
+        description: "Max URLs per parallel runner chunk"
+        required: false
+        default: "350"
+        type: string
 env:
   SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
   MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
@@ -241,9 +256,11 @@ jobs:
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/input/URLList${TIMESTAMP}.csv" 2>/dev/null || true
 
           # Temp: raw chunk CSVs and URL list
-          for f in chunks/*bisonoffice*.csv 2>/dev/null; do
+          shopt -s nullglob
+          for f in chunks/*bisonoffice*.csv chunks/**/*bisonoffice*.csv; do
             [ -f "$f" ] && cp "$f" "ftp_output/${COMPETITOR}/${DATE}/output/temp/" || true
           done
+          shopt -u nullglob
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/output/temp/URLListForScrap${TIMESTAMP}.csv" 2>/dev/null || true
 
           # Output: FinalScrappedData
