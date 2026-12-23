@@ -878,10 +878,14 @@ class BisonofficeScraper:
 
         for line in response.text.splitlines():
             if line.lower().startswith("sitemap:"):
-                sitemap_url = line.split(":", 1)[1].strip()
-                sitemap_url = self.append_bo_param(sitemap_url)
-                self.log(f"Extracted Sitemap URL: {sitemap_url}", "INFO")
-                return sitemap_url
+                raw_val = line.split(":", 1)[1].strip()
+                if not raw_val:
+                    continue
+                sitemap_url = raw_val.split()[0]
+                if sitemap_url.startswith("http"):
+                    sitemap_url = self.append_bo_param(sitemap_url)
+                    self.log(f"Extracted Sitemap URL: {sitemap_url}", "INFO")
+                    return sitemap_url
 
         self.log("No Sitemap directive found in robots.txt", "WARNING")
         return None
