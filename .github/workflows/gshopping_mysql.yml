@@ -1,4 +1,5 @@
 name: Google Shopping Scraper (MySQL Flow)
+run-name: "Google Shopping (depth ${{ inputs.run_depth || '1' }}/${{ inputs.max_depth || '200' }}) [${{ inputs.pr_issue_type || 'global' }}]"
 
 on:
   workflow_dispatch:
