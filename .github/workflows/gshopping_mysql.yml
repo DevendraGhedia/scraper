@@ -1,5 +1,5 @@
 name: Google Shopping Scraper (MySQL Flow)
-run-name: "Google Shopping (depth ${{ inputs.run_depth || '1' }}/${{ inputs.max_depth || '200' }}) [${{ inputs.pr_issue_type || 'global' }}]"
+run-name: "Google Shopping (depth ${{ inputs.run_depth || '1' }}/${{ inputs.max_depth || '500' }}) [${{ inputs.pr_issue_type || 'global' }}]"
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ on:
       products_per_hour:
         description: "Expected products per worker per hour"
         required: true
-        default: "35"
+        default: "200"
         type: string
       max_runtime_hours:
         description: "Maximum hours per worker"
@@ -47,7 +47,7 @@ on:
       claim_limit:
         description: "Products claimed per worker (blank = products_per_hour * max_runtime_hours)"
         required: false
-        default: ""
+        default: "1000"
         type: string
       run_depth:
         description: "Current recursive run depth"
@@ -57,7 +57,7 @@ on:
       max_depth:
         description: "Maximum recursive run depth"
         required: true
-        default: "200"
+        default: "500"
         type: string
       pr_issue_type:
         description: "Optional PR issue type filter (no_match, wrong_matches, missing_products, new_products, or all; blank = global queue)"
@@ -330,16 +330,16 @@ jobs:
           PY
 
       - name: Trigger next round workflow
-        if: ${{ (fromJSON(steps.check_rem.outputs.pending_count || '0') > 0 || fromJSON(steps.check_rem.outputs.claimed_count || '0') > 0 || steps.check_rem.outputs.db_error == 'true') && fromJSON(github.event.inputs.run_depth || '1') < fromJSON(github.event.inputs.max_depth || '200') }}
+        if: ${{ (fromJSON(steps.check_rem.outputs.pending_count || '0') > 0 || fromJSON(steps.check_rem.outputs.claimed_count || '0') > 0 || steps.check_rem.outputs.db_error == 'true') && fromJSON(github.event.inputs.run_depth || '1') < fromJSON(github.event.inputs.max_depth || '500') }}
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const runDepth = Number('${{ github.event.inputs.run_depth || '1' }}');
             const nextDepth = runDepth + 1;
-            const totalChunks = '${{ github.event.inputs.total_chunks || '20' }}';
-            const maxDepth = '${{ github.event.inputs.max_depth || '200' }}';
-            const productsPerHour = '${{ github.event.inputs.products_per_hour || '35' }}';
+            const totalChunks = '${{ github.event.inputs.total_chunks || '25' }}';
+            const maxDepth = '${{ github.event.inputs.max_depth || '500' }}';
+            const productsPerHour = '${{ github.event.inputs.products_per_hour || '200' }}';
             const maxRuntimeHours = '${{ github.event.inputs.max_runtime_hours || '6' }}';
             const claimLimit = '${{ github.event.inputs.claim_limit }}';
             const startSales = '${{ github.event.inputs.start_sales }}';
